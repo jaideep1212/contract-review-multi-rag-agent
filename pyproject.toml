@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contract-review"
+version = "0.1.0"
+description = "Multi-RAG agent prototype for AI-assisted contract review"
+requires-python = ">=3.11,<3.13"     # unstructured's PDF stack is most reliable on 3.11/3.12
+dependencies = [                       # needed by everything (common)
+    "pydantic>=2",
+    "pydantic-settings",
+    "pyyaml",
+]
+
+[project.optional-dependencies]       # installed only when asked for
+ingestion = ["unstructured[pdf]", "langchain-text-splitters"]
+retrieval = ["fastapi", "uvicorn"]
+hf        = ["langchain-huggingface", "sentence-transformers"]
+openai    = ["langchain-openai"]
+qdrant    = ["langchain-qdrant"]
+pgvector  = ["langchain-postgres", "psycopg[binary]"]
+pinecone  = ["langchain-pinecone"]
+azure     = ["azure-search-documents", "azure-identity"]
+dev       = ["pytest>=8", "pytest-cov", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]                       # the package lives under src/
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
