@@ -1,5 +1,11 @@
 """Shared pytest setup.
 
+Fixtures:
+    contract_draft_pdf -> the sample contract (tests/data/drafts/contract_draft.pdf)
+    samples            -> folder of generated sample files (Word, Excel, PowerPoint, HTML,
+                          e-mail) for the parser tests; skipped if the format libraries
+                          (installed with unstructured[all-docs]) are missing
+
 Adds an opt-in dump of the chunks that tests create:
     pytest --dump-chunks                      -> logs/test_runs/chunks_<timestamp>.jsonl
     pytest --dump-chunks --dump-dir other/dir -> custom folder
@@ -8,6 +14,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
@@ -82,3 +89,80 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config: pytest.Config)
     path = config.stash.get(DUMP_PATH_KEY, None)
     if path is not None:
         terminalreporter.write_sep("-", f"chunk dump written to {path}")
+
+
+# ---------- Sample files for the parser tests ----------
+
+@pytest.fixture(scope="session")
+def samples(tmp_path_factory) -> Path:
+    from datetime import date
+
+    # Installed with unstructured[all-docs]. Missing -> skip the tests that need samples.
+    docx = pytest.importorskip("docx", reason="python-docx not installed: "
+                               'pip install "unstructured[all-docs]>=0.27,<0.28"')
+    openpyxl = pytest.importorskip("openpyxl", reason="openpyxl not installed")
+    pptx = pytest.importorskip("pptx", reason="python-pptx not installed")
+    from pptx.util import Inches
+    Document, Workbook, Presentation = docx.Document, openpyxl.Workbook, pptx.Presentation
+
+    d = tmp_path_factory.mktemp("samples")
+
+    doc = Document()
+    doc.sections[0].header.paragraphs[0].text = "CONFIDENTIAL header"
+    doc.add_heading("1 General", 1)
+    doc.add_paragraph("This document lists spare-part commitments.")
+    doc.add_heading("1.1 Spare parts", 2)
+    doc.add_paragraph("Table 1 - Spare part stock", style="Caption")
+    t = doc.add_table(rows=4, cols=3)
+    t.cell(0, 0).text = "Part"
+    t.cell(0, 1).merge(t.cell(0, 2)).text = "Stock"
+    t.cell(1, 1).text, t.cell(1, 2).text = "Min", "Max"
+    t.cell(0, 0).merge(t.cell(1, 0))
+    for r, row in enumerate([("Gearbox", "2", "4"), ("Blade bearing", "1", "3")], 2):
+        for c, value in enumerate(row):
+            t.cell(r, c).text = value
+    doc.add_paragraph("Stock is reviewed quarterly.", style="List Bullet")
+    doc.add_paragraph("Shortfalls are reported within 5 days.", style="List Bullet")
+    doc.save(d / "spares.docx")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "KPIs"
+    ws["A1"] = "Service KPI targets"
+    ws.append(["KPI", "Target", "Since"])
+    ws.append(["Availability", 0.97, date(2025, 1, 1)])
+    ws["B3"].number_format = "0%"
+    ws.append([])
+    ws.append(["Region", "Technicians"])
+    ws.append(["North", 12])
+    wb.save(d / "kpis.xlsx")
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    slide.shapes.title.text = "Service performance"
+    table = slide.shapes.add_table(2, 2, Inches(.5), Inches(2), Inches(6), Inches(1)).table
+    for r, (a, b) in enumerate([("Region", "Availability"), ("North", "97.5%")]):
+        table.cell(r, 0).text, table.cell(r, 1).text = a, b
+    slide.notes_slide.notes_text_frame.text = "Mention the P1 response time."
+    prs.save(d / "deck.pptx")
+
+    (d / "sla.html").write_text(
+        "<html><body><nav>Home | About</nav><h2>4.2 Service Levels</h2>"
+        "<p>Targets per severity:</p><table>"
+        '<tr><th rowspan="2">Severity</th><th colspan="2">Targets</th></tr>'
+        "<tr><th>Response</th><th>Resolution</th></tr>"
+        "<tr><td>P1</td><td>1 hour</td><td>5 days</td></tr></table></body></html>",
+        encoding="utf-8")
+
+    msg = EmailMessage()
+    msg["Subject"] = "Review comments on clause 4.2"
+    msg["From"] = "legal@example.com"
+    msg["To"] = "contracts@example.com"
+    msg.set_content("plain")
+    msg.add_alternative("<p>Clause 4.2 is too aggressive:</p><table><tr><th>Severity</th>"
+                        "<th>Proposed</th></tr><tr><td>P1</td><td>2 hours</td></tr></table>",
+                        subtype="html")
+    msg.add_attachment(b"Part,Lead time\nGearbox,12 weeks\n", maintype="text", subtype="csv",
+                       filename="lead_times.csv")
+    (d / "comments.eml").write_bytes(bytes(msg))
+    return d

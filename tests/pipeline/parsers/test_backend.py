@@ -4,7 +4,6 @@ Office/web/e-mail formats and PDFs in 'fast' mode run without the layout model.
 The hi_res test on the sample contract is slow and needs the model: opt in with RUN_HIRES=1.
 """
 import os
-from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
@@ -20,67 +19,6 @@ from contract_review.pipeline.parsers.backend import (
 pytest.importorskip("unstructured")
 
 FAST = PartitionConfig(strategy="fast")
-
-
-# ---------- Sample files ----------
-
-@pytest.fixture(scope="module")
-def samples(tmp_path_factory) -> Path:
-    from datetime import date
-
-    from docx import Document
-    from openpyxl import Workbook
-    from pptx import Presentation
-    from pptx.util import Inches
-
-    d = tmp_path_factory.mktemp("unstructured_samples")
-
-    doc = Document()
-    doc.sections[0].header.paragraphs[0].text = "CONFIDENTIAL header"
-    doc.add_heading("1 General", 1)
-    doc.add_paragraph("This document lists spare-part commitments.")
-    doc.add_heading("1.1 Spare parts", 2)
-    t = doc.add_table(rows=4, cols=3)
-    t.cell(0, 0).text = "Part"
-    t.cell(0, 1).merge(t.cell(0, 2)).text = "Stock"
-    t.cell(1, 1).text, t.cell(1, 2).text = "Min", "Max"
-    t.cell(0, 0).merge(t.cell(1, 0))
-    for r, row in enumerate([("Gearbox", "2", "4"), ("Blade bearing", "1", "3")], 2):
-        for c, value in enumerate(row):
-            t.cell(r, c).text = value
-    doc.save(d / "spares.docx")
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "KPIs"
-    ws.append(["KPI", "Target", "Since"])
-    ws.append(["Availability", 0.97, date(2025, 1, 1)])
-    ws.append([])
-    ws.append(["Region", "Technicians"])
-    ws.append(["North", 12])
-    wb.save(d / "kpis.xlsx")
-
-    prs = Presentation()
-    slide = prs.slides.add_slide(prs.slide_layouts[5])
-    slide.shapes.title.text = "Service performance"
-    table = slide.shapes.add_table(2, 2, Inches(.5), Inches(2), Inches(6), Inches(1)).table
-    for r, (a, b) in enumerate([("Region", "Availability"), ("North", "97.5%")]):
-        table.cell(r, 0).text, table.cell(r, 1).text = a, b
-    slide.notes_slide.notes_text_frame.text = "Mention the P1 response time."
-    prs.save(d / "deck.pptx")
-
-    msg = EmailMessage()
-    msg["Subject"] = "Review comments on clause 4.2"
-    msg["From"] = "legal@example.com"
-    msg["To"] = "contracts@example.com"
-    msg.set_content("plain")
-    msg.add_alternative("<p>Clause 4.2 is too aggressive:</p><table><tr><th>Severity</th>"
-                        "<th>Proposed</th></tr><tr><td>P1</td><td>2 hours</td></tr></table>",
-                        subtype="html")
-    msg.add_attachment(b"Part,Lead time\nGearbox,12 weeks\n", maintype="text", subtype="csv",
-                       filename="lead_times.csv")
-    (d / "comments.eml").write_bytes(bytes(msg))
-    return d
 
 
 def by_category(elements, category):
