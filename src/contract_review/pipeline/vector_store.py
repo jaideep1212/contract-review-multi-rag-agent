@@ -1,0 +1,236 @@
+"""vector_store.py - piece 4 of the pipeline: store knowledge-base vectors, search them.
+
+    parse ──► chunk ──► embed ──► vector_store.replace_documents()   (ingestion)
+                                  vector_store.search()  ◄── retrieve (draft review)
+
+Qdrant in local mode: an embedded database in a folder (VECTOR_STORE_PATH), no server,
+no network. The same code works against a Qdrant server later (VectorStoreConfig.url).
+
+Rules enforced here:
+  - Only the knowledge base is stored. Draft chunks are refused - drafts stay in memory.
+  - One embedding model per collection. Every point records its model; opening a collection
+    with another model, or another vector size, fails instead of mixing incomparable vectors.
+  - Re-ingesting a document replaces ALL its old chunks (delete by doc_id, then insert).
+    Chunk IDs depend on position, so an inserted paragraph changes every later ID - a plain
+    upsert would leave the old chunks behind as duplicates.
+  - Search filters run inside the database: section, document type, contract to exclude.
+"""
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from contract_review.common.models import Chunk, ChunkMetadata, DocType, Section
+
+from .embed import EmbeddedChunk
+
+__all__ = ["SearchHit", "StoreError", "VectorStore", "VectorStoreConfig"]
+
+ENV_NAMES = {"path": "VECTOR_STORE_PATH", "collection": "VECTOR_COLLECTION",
+             "url": "VECTOR_STORE_URL"}
+INDEXED_FIELDS = ("doc_id", "section", "doc_type", "contract_id", "element_type", "clause_id")
+MODEL_FIELD = "embedding_model"
+_ID_NAMESPACE = uuid.UUID("6f2a4c1e-6a0b-4f7e-9a51-3b2a8c0d9e11")   # chunk_id -> point id
+
+
+@dataclass(frozen=True)
+class VectorStoreConfig:
+    path: Path = Path(".qdrant")          # local mode folder (not committed)
+    collection: str = "contract_kb"
+    url: str | None = None                # a Qdrant server instead of the folder, later
+
+    def __post_init__(self) -> None:
+        if not self.collection.strip():
+            raise ValueError("collection must not be empty")
+
+    @classmethod
+    def from_env(cls, env_file: str | Path = ".env") -> VectorStoreConfig:
+        """Settings from .env (VECTOR_STORE_PATH, ...); a name that is not set keeps its
+        default. Real environment variables win over the file."""
+        from dotenv import load_dotenv
+        load_dotenv(env_file, override=False)
+        values: dict = {}
+        for name, var in ENV_NAMES.items():
+            raw = (os.environ.get(var) or "").strip()
+            if raw:
+                values[name] = Path(raw) if name == "path" else raw
+        return cls(**values)
+
+
+class StoreError(RuntimeError):
+    """The store refused an operation. The message says why."""
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    chunk: Chunk
+    score: float                          # cosine similarity, 1.0 = same direction
+
+
+class VectorStore:
+    """One collection of knowledge-base chunks for one embedding model."""
+
+    def __init__(self, config: VectorStoreConfig, *, model_name: str, dimension: int,
+                 client=None) -> None:
+        self.config = config
+        self.model_name = model_name
+        self.dimension = dimension
+        self._client = client or self._connect(config)
+        try:
+            self._ensure_collection()
+        except Exception:
+            self._client.close()           # never leave the folder locked after a refusal
+            raise
+
+    @classmethod
+    def for_embedder(cls, config: VectorStoreConfig, embedder) -> VectorStore:
+        """The usual way to open the store: model and vector size come from the Embedder."""
+        return cls(config, model_name=embedder.model_name, dimension=embedder.dimension)
+
+    # ---------- write ----------
+
+    def replace_documents(self, embedded: Iterable[EmbeddedChunk]) -> int:
+        """Store the chunks of one or more documents, removing each document's old chunks
+        first. Returns the number of chunks stored."""
+        items = list(embedded)
+        if not items:
+            return 0
+        drafts = {e.chunk.metadata.doc_id for e in items
+                  if e.chunk.metadata.doc_type == DocType.CONTRACT_DRAFT}
+        if drafts:
+            raise StoreError(f"draft chunks are never stored (documents: {sorted(drafts)}): "
+                             "drafts are reviewed in memory only")
+        bad = [e.chunk.metadata.chunk_id for e in items if len(e.vector) != self.dimension]
+        if bad:
+            raise StoreError(f"{len(bad)} vector(s) have the wrong size for this collection "
+                             f"({self.dimension}): first chunk {bad[0]}")
+
+        from qdrant_client import models
+        for doc_id in sorted({e.chunk.metadata.doc_id for e in items}):
+            self.delete_document(doc_id)
+        points = [models.PointStruct(id=_point_id(e.chunk.metadata.chunk_id),
+                                     vector=e.vector, payload=self._payload(e))
+                  for e in items]
+        for i in range(0, len(points), 256):
+            self._client.upsert(self.config.collection, points=points[i:i + 256], wait=True)
+        return len(points)
+
+    def delete_document(self, doc_id: str) -> None:
+        from qdrant_client import models
+        self._client.delete(self.config.collection, wait=True,
+                            points_selector=models.FilterSelector(filter=_match(doc_id=doc_id)))
+
+    # ---------- read ----------
+
+    def search(self, vector: list[float], *, k: int = 5,
+               sections: Iterable[Section] | None = None,
+               doc_types: Iterable[DocType] | None = None,
+               exclude_contract_id: str | None = None,
+               min_score: float | None = None) -> list[SearchHit]:
+        """The k most similar chunks, best first, filtered inside the database.
+
+        sections / doc_types: keep only these (None = all).
+        exclude_contract_id: leave out one contract, e.g. the draft's own earlier versions.
+        """
+        if len(vector) != self.dimension:
+            raise StoreError(f"query vector has size {len(vector)}, collection uses "
+                             f"{self.dimension}")
+        from qdrant_client import models
+        must, must_not = [], []
+        if sections is not None:
+            must.append(models.FieldCondition(key="section", match=models.MatchAny(
+                any=[Section(s).value for s in sections])))
+        if doc_types is not None:
+            must.append(models.FieldCondition(key="doc_type", match=models.MatchAny(
+                any=[DocType(d).value for d in doc_types])))
+        if exclude_contract_id is not None:
+            must_not.append(models.FieldCondition(
+                key="contract_id", match=models.MatchValue(value=exclude_contract_id)))
+        query_filter = models.Filter(must=must, must_not=must_not) if must or must_not else None
+        result = self._client.query_points(self.config.collection, query=vector, limit=k,
+                                           query_filter=query_filter, with_payload=True,
+                                           score_threshold=min_score)
+        return [SearchHit(_chunk_from_payload(p.payload), float(p.score))
+                for p in result.points]
+
+    def count(self, doc_id: str | None = None) -> int:
+        flt = _match(doc_id=doc_id) if doc_id else None
+        return self._client.count(self.config.collection, count_filter=flt, exact=True).count
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> VectorStore:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ---------- internals ----------
+
+    @staticmethod
+    def _connect(config: VectorStoreConfig):
+        try:
+            from qdrant_client import QdrantClient
+        except ImportError as exc:
+            raise StoreError("qdrant-client is not installed: pip install qdrant-client") \
+                from exc
+        if config.url:
+            return QdrantClient(url=config.url)
+        Path(config.path).mkdir(parents=True, exist_ok=True)
+        try:
+            return QdrantClient(path=str(config.path))
+        except RuntimeError as exc:                    # folder locked by another process
+            raise StoreError(f"{config.path} is in use by another program: local mode "
+                             "allows one process at a time") from exc
+
+    def _ensure_collection(self) -> None:
+        from qdrant_client import models
+        name = self.config.collection
+        if not self._client.collection_exists(name):
+            self._client.create_collection(name, vectors_config=models.VectorParams(
+                size=self.dimension, distance=models.Distance.COSINE))
+            if self.config.url:                        # indexes only work on a Qdrant server
+                for key in INDEXED_FIELDS:
+                    self._client.create_payload_index(name, key,
+                                                      models.PayloadSchemaType.KEYWORD)
+            return
+        size = self._client.get_collection(name).config.params.vectors.size
+        if size != self.dimension:
+            raise StoreError(f"collection '{name}' holds {size}-dimensional vectors, the model "
+                             f"gives {self.dimension}: use another VECTOR_COLLECTION or "
+                             "re-ingest the knowledge base")
+        points, _ = self._client.scroll(name, limit=1, with_payload=[MODEL_FIELD])
+        stored = points[0].payload.get(MODEL_FIELD) if points else None
+        if stored is not None and stored != self.model_name:
+            raise StoreError(f"collection '{name}' was built with {stored}, not "
+                             f"{self.model_name}: vectors of different models cannot be "
+                             "compared - use another VECTOR_COLLECTION or re-ingest")
+
+    def _payload(self, e: EmbeddedChunk) -> dict:
+        payload = e.chunk.to_vector_metadata()
+        payload["text"] = e.chunk.text
+        payload[MODEL_FIELD] = self.model_name
+        return payload
+
+
+def _point_id(chunk_id: str) -> str:
+    """Qdrant needs a UUID or integer id: derived from the chunk id, so it is stable too."""
+    return str(uuid.uuid5(_ID_NAMESPACE, chunk_id))
+
+
+def _match(**conditions):
+    from qdrant_client import models
+    return models.Filter(must=[models.FieldCondition(key=k, match=models.MatchValue(value=v))
+                               for k, v in conditions.items()])
+
+
+def _chunk_from_payload(payload: dict) -> Chunk:
+    """Rebuild the Chunk from what was stored (the reverse of Chunk.to_vector_metadata)."""
+    data = {k: v for k, v in payload.items() if k not in ("text", MODEL_FIELD)}
+    path = data.get("heading_path") or ""
+    data["heading_path"] = path.split(" > ") if path else []
+    return Chunk(text=payload["text"], metadata=ChunkMetadata.model_validate(data))
