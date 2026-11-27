@@ -6,22 +6,30 @@ build-backend = "setuptools.build_meta"
 name = "contract-review"
 version = "0.1.0"
 description = "Multi-RAG agent prototype for AI-assisted contract review"
-requires-python = "3.12"     # unstructured's PDF stack is most reliable on 3.11/3.12
+# 3.12 exactly on Windows: unstructured's hi_res models (tables in PDFs, scans) install only
+# on 3.12 there. On 3.13 the install succeeds but hi_res is missing.
+requires-python = ">=3.12,<3.13"
 dependencies = [                       # needed by everything (common)
     "pydantic>=2",
-    "pydantic-settings",
-    "pyyaml",
+    "python-dotenv>=1",                # reads .env
+    "pyyaml>=6",                       # knowledge-base manifests
 ]
 
 [project.optional-dependencies]       # installed only when asked for
-ingestion = ["unstructured[pdf]", "langchain-text-splitters", "beautifulsoup4"]
+# The five pieces. Install all of them with:  pip install -e ".[all,dev]"
+ingestion = ["unstructured[all-docs]>=0.27,<0.28"]   # parse: every format, hi_res, OCR
+hf        = ["sentence-transformers>=5"]             # embed: bge-small, run locally
+qdrant    = ["qdrant-client>=1.15"]                  # vector_store: Qdrant local mode
+all       = ["contract-review[ingestion,hf,qdrant]"]
+langchain = ["langchain-core"]                       # optional: Chunk.to_langchain_document()
+
+# Later / alternatives - not used by the current code.
 retrieval = ["fastapi", "uvicorn"]
-hf        = ["langchain-huggingface", "sentence-transformers"]
 openai    = ["langchain-openai"]
-qdrant    = ["langchain-qdrant"]
 pgvector  = ["langchain-postgres", "psycopg[binary]"]
 pinecone  = ["langchain-pinecone"]
 azure     = ["azure-search-documents", "azure-identity"]
+
 dev       = ["pytest>=8", "pytest-cov", "ruff"]
 
 [tool.setuptools.packages.find]
