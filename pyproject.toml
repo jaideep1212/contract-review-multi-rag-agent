@@ -14,7 +14,7 @@ dependencies = [                       # needed by everything (common)
 ]
 
 [project.optional-dependencies]       # installed only when asked for
-ingestion = ["unstructured[pdf]", "langchain-text-splitters"]
+ingestion = ["unstructured[pdf]", "langchain-text-splitters", "beautifulsoup4"]
 retrieval = ["fastapi", "uvicorn"]
 hf        = ["langchain-huggingface", "sentence-transformers"]
 openai    = ["langchain-openai"]
