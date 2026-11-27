@@ -5,7 +5,7 @@ from contract_review.common.models import (
 )
 
 BASE = dict(
-    source_file="drafts/contract_draft.pdf", doc_type=DocType.CONTRACT_DRAFT,
+    source_file="drafts/contract_001.pdf", doc_type=DocType.CONTRACT_DRAFT,
     section=Section.SERVICE, classification_method=ClassificationMethod.HEADING_RULE,
     classification_confidence=1.0, element_type=ElementType.TEXT, run_id="test",
 )

@@ -1,17 +1,26 @@
-"""Shared pieces for every format backend.
+"""Shared pieces for turning unstructured's output into our blocks.
 
-Each backend turns a file into a flat list of Blocks in reading order. parse.py then adds the
-heading context and builds ParsedElements, so all formats behave the same downstream.
+    backend.py ──► list[RawElement] ──► postprocess.py ──► list[Block]
+                                             │ uses
+                                         base.py  (this file)
+
+What is here: the settings (ParseConfig), the per-file state (ParseContext), the block
+type, heading checks, a text fix for a wrongly mapped glyph, and the table cleaner that
+turns unstructured's table HTML into a grid whose every row reads on its own.
+Depends only on models.py and the backend's PartitionConfig - not on unstructured itself.
 """
 from __future__ import annotations
 
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from contract_review.common.models import ImageInfo, TableData
+
+from .backend import PartitionConfig
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PILImage
@@ -25,40 +34,29 @@ ImageDescriber = Callable[["PILImage", str], "str | None"]
 
 @dataclass(frozen=True)
 class ParseConfig:
-    # --- layout (PDF and OCR pages)
-    margin_band: float = 0.08            # top/bottom share of the page checked for headers/footers
-    repeat_ratio: float = 0.5            # ... dropped if repeating on at least this share of pages
-    heading_size_ratio: float = 1.15     # heading = bold and this much bigger than body text
-    paragraph_gap_ratio: float = 2.0     # gap > this x normal line gap -> new paragraph
-    layout_table_area: float = 0.8       # tables covering most of a page are layout boxes
-    skip_front_matter: bool = True       # drop cover/contents before the first numbered heading
-    glyph_fixes: dict[str, dict[str, str]] = field(
-        default_factory=lambda: {"Symbol": {"\u2021": "\u2265"}}  # Symbol-font >= read as dagger
-    )
-    # --- OCR (Tesseract)
-    ocr_enabled: bool = True
-    ocr_lang: str = "eng"
-    ocr_dpi: int = 300
-    tesseract_cmd: str | None = None     # Windows, if not on PATH:
-                                         # r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-    min_ocr_confidence: float = 40.0     # words below this are dropped
-    scanned_page_min_chars: int = 30     # fewer text-layer characters -> treat page as scanned
-    min_image_size_pt: float = 60.0      # smaller pictures are icons/logos: ignored
-    detect_image_tables: bool = True     # rebuild table grids inside images (img2table)
-    borderless_tables: bool = False      # also look for tables without ruling lines (slower)
+    # How unstructured reads the file (strategy, languages, attachments ...).
+    partition: PartitionConfig = field(default_factory=PartitionConfig)
+    # Headers/footers: unstructured labels most of them. Text inside these top/bottom bands
+    # that repeats on at least this share of pages is dropped too (catches the rest).
+    margin_band: float = 0.08
+    repeat_ratio: float = 0.5
+    # Drop cover page and table of contents: everything before the first numbered heading.
+    skip_front_matter: bool = True
+    # (pattern, replacement) applied to all text. pdfminer reads the Symbol-font ">=" of the
+    # template as a double dagger; font names are not visible after unstructured, so the fix
+    # is by context: a dagger directly before a number.
+    text_fixes: tuple[tuple[str, str], ...] = ((r"\u2021(?=\s*\d)", "\u2265"),)
     image_describer: ImageDescriber | None = None   # e.g. a vision LLM, for photos without text
-    asset_dir: Path | None = None        # save image crops here (knowledge base); None for drafts
+    asset_dir: Path | None = None   # image crops for the knowledge base; None for drafts
 
 
 @dataclass
 class ParseContext:
-    """Per-file state handed to backends."""
+    """Per-file state."""
     config: ParseConfig
     doc_id: str
-    path: Path
+    path: Path | None
     warnings: list[str] = field(default_factory=list)
-    # Parse another file into blocks with the right backend (email attachments, converted files).
-    child: Callable[[Path], list[Block]] | None = None
 
     def warn(self, message: str) -> None:
         if message not in self.warnings:
@@ -79,15 +77,16 @@ class Block:
     number: str | None = None      # headings: "2.1"
     table: TableData | None = None
     image: ImageInfo | None = None
+    source_image: str | None = None   # saved crop of the table/picture (knowledge base only)
 
 
-def table_block(table: TableData, page: int | None) -> Block:
-    return Block("table", table.to_markdown(), page, table=table)
+def table_block(table: TableData, page: int | None, source_image: str | None = None) -> Block:
+    return Block("table", table.to_markdown(), page, table=table, source_image=source_image)
 
 
 def image_block(info: ImageInfo, page: int | None) -> Block | None:
     text = info.as_text()
-    return Block("image", text, page, image=info) if text else None
+    return Block("image", text, page, image=info, source_image=info.asset_path) if text else None
 
 
 # ---------- Patterns ----------
@@ -97,7 +96,6 @@ PAGE_MARKER = re.compile(r"\bpage\s+\d+(\s+of\s+\d+)?\b", re.IGNORECASE)
 FIGURE_CAPTION = re.compile(r"^(figure|fig\.|image|photo|diagram|chart)\s*\d+", re.IGNORECASE)
 TABLE_CAPTION = re.compile(r"^table\s*\d+", re.IGNORECASE)
 TOC_TITLE = re.compile(r"^(table of contents|contents)$", re.IGNORECASE)
-LIST_ITEM = re.compile(r"^([\u2022\u25aa\u25cf\-\u2013*]|\(?[a-z0-9]{1,3}\))\s+")
 SENTENCE_END = (".", ";", ":", "!", "?")
 _NUMERICISH = re.compile(r"^[\s\d.,%\u2265\u2264<>=+\-/€$£:]+$")
 
@@ -113,9 +111,23 @@ def heading(text: str, page: int | None, fallback_level: int = 1) -> Block:
 
 
 def looks_like_heading_text(text: str, max_len: int = 100) -> bool:
-    """Numbered, short and not a sentence: used where font information is missing."""
+    """Numbered, short and not a sentence. Used to check unstructured's 'Title' guesses:
+    '3.3 Forecasts; Capacity' passes, '3. Safety stock shall be rotated ...' does not."""
     return bool(HEADING_NUMBER.match(text)) and len(text) <= max_len \
         and not text.rstrip().endswith(SENTENCE_END)
+
+
+# ---------- Text fixes ----------
+
+@cache
+def _compiled(fixes: tuple[tuple[str, str], ...]) -> tuple[tuple[re.Pattern, str], ...]:
+    return tuple((re.compile(p), r) for p, r in fixes)
+
+
+def fix_text(text: str, config: ParseConfig) -> str:
+    for pattern, replacement in _compiled(config.text_fixes):
+        text = pattern.sub(replacement, text)
+    return text
 
 
 # ---------- Tables ----------
@@ -245,10 +257,10 @@ def html_table_rows(table_tag) -> list[list[str | None]]:
     return grid
 
 
-# ---------- Misc ----------
+# ---------- Lists and page breaks ----------
 
 def merge_list_items(blocks: list[Block]) -> list[Block]:
-    """Consecutive list items become one list block."""
+    """Consecutive list items become one list block (unstructured returns one per item)."""
     out: list[Block] = []
     for b in blocks:
         if b.kind == "list" and out and out[-1].kind == "list" and out[-1].page == b.page:
@@ -258,26 +270,16 @@ def merge_list_items(blocks: list[Block]) -> list[Block]:
     return out
 
 
-def text_to_blocks(text: str, page: int | None = None) -> list[Block]:
-    """Plain text (email bodies, .txt): blank-line paragraphs, numbered short lines as headings,
-    tab-separated runs as tables."""
-    blocks: list[Block] = []
-    for para in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
-        lines = [ln.rstrip() for ln in para.split("\n") if ln.strip()]
-        if not lines:
-            continue
-        if len(lines) >= 2 and all("\t" in ln for ln in lines):
-            table = normalize_table([ln.split("\t") for ln in lines])
-            if table:
-                blocks.append(table_block(table, page))
-                continue
-        if looks_like_heading_text(lines[0].strip()):
-            blocks.append(heading(lines[0].strip(), page))
-            lines = lines[1:]
-            if not lines:
-                continue
-        if all(LIST_ITEM.match(ln.strip()) for ln in lines):
-            blocks.extend(Block("list", ln.strip(), page) for ln in lines)
+def merge_across_pages(blocks: list[Block]) -> list[Block]:
+    """A paragraph cut by a page break comes back as two elements. Rejoin when the first has
+    no sentence end AND the second starts lowercase - both, so two clauses are never glued."""
+    out: list[Block] = []
+    for b in blocks:
+        last = out[-1] if out else None
+        if (last is not None and b.kind == "text" and last.kind == "text"
+                and b.page != last.page and not last.text.rstrip().endswith(SENTENCE_END)
+                and b.text[:1].islower()):
+            last.text = f"{last.text} {b.text}"
         else:
-            blocks.append(Block("text", " ".join(ln.strip() for ln in lines), page))
-    return merge_list_items(blocks)
+            out.append(b)
+    return out

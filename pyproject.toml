@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "contract-review"
 version = "0.1.0"
 description = "Multi-RAG agent prototype for AI-assisted contract review"
-requires-python = ">=3.11,<3.13"     # unstructured's PDF stack is most reliable on 3.11/3.12
+requires-python = "3.12"     # unstructured's PDF stack is most reliable on 3.11/3.12
 dependencies = [                       # needed by everything (common)
     "pydantic>=2",
     "pydantic-settings",

@@ -1,4 +1,4 @@
-"""parsers/base.py: table cleaning, headings, plain-text splitting. No files, no OCR."""
+"""parsers/base.py: table cleaning, headings, text fixes, page breaks. No files needed."""
 import pytest
 
 from contract_review.common.models import ImageInfo, TableData
@@ -6,14 +6,16 @@ from contract_review.pipeline.parsers.base import (
     Block,
     ParseConfig,
     ParseContext,
+    fix_text,
     heading,
     html_table_rows,
     image_block,
     looks_like_heading_text,
+    merge_across_pages,
     merge_list_items,
     merge_tables,
     normalize_table,
-    text_to_blocks,
+    table_block,
 )
 
 # ---------- normalize_table ----------
@@ -108,6 +110,26 @@ def test_html_colspan_rowspan_become_none():
                                             "Targets / Resolution"]
 
 
+def test_html_from_unstructured_word_table():
+    # Exactly what unstructured returned for the Word sample: <td> only, with spans.
+    bs4 = pytest.importorskip("bs4")
+    html = ('<table><tr><td rowspan="2">Part</td><td colspan="2">Stock</td></tr>'
+            "<tr><td>Min</td><td>Max</td></tr><tr><td>Gearbox</td><td>2</td><td>4</td></tr>"
+            "<tr><td>Blade bearing</td><td>1</td><td>3</td></tr></table>")
+    table = normalize_table(html_table_rows(bs4.BeautifulSoup(html, "html.parser").table))
+    assert table.header == ["Part", "Stock / Min", "Stock / Max"]
+    assert table.row_text(1) == "Part: Blade bearing; Stock / Min: 1; Stock / Max: 3"
+
+
+def test_html_with_thead_and_tbody():
+    # Table-structure models write <thead>/<tbody>; rows must still be found.
+    bs4 = pytest.importorskip("bs4")
+    html = ("<table><thead><tr><th>Metric</th><th>Target</th></tr></thead><tbody>"
+            "<tr><td>On-time delivery</td><td>\u2265 95%</td></tr></tbody></table>")
+    table = normalize_table(html_table_rows(bs4.BeautifulSoup(html, "html.parser").table))
+    assert table.row_text(0) == "Metric: On-time delivery; Target: \u2265 95%"
+
+
 # ---------- headings ----------
 
 @pytest.mark.parametrize(("text", "number", "level", "title"), [
@@ -137,6 +159,12 @@ def test_looks_like_heading_text(text, expected):
 
 # ---------- blocks, context ----------
 
+def test_table_block_keeps_its_source_image():
+    t = TableData(header=["A"], rows=[["1"]])
+    assert table_block(t, 3, source_image="assets/d1/table-3-1.jpg").source_image.endswith(".jpg")
+    assert table_block(t, 3).source_image is None                   # drafts: nothing saved
+
+
 def test_image_without_readable_text_gives_no_block():
     assert image_block(ImageInfo(source="raster"), 1) is None
     assert image_block(ImageInfo(source="vector", caption="Figure 1"), 1).text == "Figure 1"
@@ -155,19 +183,46 @@ def test_warnings_are_not_repeated():
     assert ctx.warnings == ["scanned pages found"]
 
 
-def test_config_is_frozen():
+def test_config_is_frozen_and_defaults_to_hi_res():
+    cfg = ParseConfig()
+    assert cfg.partition.strategy == "hi_res" and cfg.asset_dir is None
     with pytest.raises(AttributeError):
-        ParseConfig().ocr_dpi = 100
+        cfg.skip_front_matter = False
 
 
-# ---------- text_to_blocks ----------
+# ---------- text fixes ----------
 
-def test_plain_text_to_blocks():
-    text = ("4.2 Service Levels\nResponse is measured\nper ticket.\n\n"
-            "- reported monthly\n- credits capped\n\n"
-            "Severity\tResponse\nP1\t1 hour\n")
-    blocks = text_to_blocks(text)
-    assert [b.kind for b in blocks] == ["heading", "text", "list", "table"]
-    assert blocks[0].number == "4.2"
-    assert blocks[1].text == "Response is measured per ticket."
-    assert blocks[3].table.row_text(0) == "Severity: P1; Response: 1 hour"
+@pytest.mark.parametrize(("raw", "fixed"), [
+    ("\u2021 95% against confirmed delivery date", "\u2265 95% against confirmed delivery date"),
+    ("yield \u202197%", "yield \u226597%"),
+    ("see note \u2021 below", "see note \u2021 below"),            # not before a number: kept
+])
+def test_dagger_before_number_becomes_greater_or_equal(raw, fixed):
+    assert fix_text(raw, ParseConfig()) == fixed
+
+
+def test_text_fixes_are_configurable():
+    cfg = ParseConfig(text_fixes=((r"\bSuppiier\b", "Supplier"),))
+    assert fix_text("The Suppiier shall", cfg) == "The Supplier shall"
+
+
+# ---------- page breaks ----------
+
+def test_paragraph_split_by_page_break_is_rejoined():
+    blocks = merge_across_pages([
+        Block("text", "The Supplier shall maintain sufficient spare", 7),
+        Block("text", "parts for the term.", 8),
+        Block("text", "New paragraph starts here.", 8),
+    ])
+    assert [b.text for b in blocks] == [
+        "The Supplier shall maintain sufficient spare parts for the term.",
+        "New paragraph starts here."]
+
+
+@pytest.mark.parametrize(("first", "second", "page2"), [
+    ("Ends with a full stop.", "lower start", 2),      # finished sentence
+    ("No sentence end", "Capital start", 2),            # new clause
+    ("No sentence end", "lower start", 1),              # same page: not a page break
+])
+def test_not_rejoined(first, second, page2):
+    assert len(merge_across_pages([Block("text", first, 1), Block("text", second, page2)])) == 2
