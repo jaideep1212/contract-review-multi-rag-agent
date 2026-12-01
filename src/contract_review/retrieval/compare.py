@@ -1,0 +1,306 @@
+"""compare.py - AI comparison of each draft clause with its knowledge-base passages.
+
+    retrieve.py finds the passages (with scores)  ->  compare.py asks Claude what they say
+    about the clause  ->  every answer is CHECKED by code  ->  review.py puts it in the report
+
+Why an LLM here: similarity search finds passages about the same subject, but cannot see
+that "within one hour" and "within two hours" differ. Claude reads the clause next to its
+passages and says whether they are consistent, where they deviate, or that the subject is
+not covered - with exact quotes.
+
+Why code checks the answer: an LLM can misquote or claim something the passages do not say.
+  - every quote must appear in the passage it names (case and spacing ignored)
+  - passage numbers must exist
+  - "consistent" / "deviates" needs at least one verified quote, otherwise the clause is
+    marked "could not be checked - review manually"
+  - refusals, cut-off answers and API errors -> "not available" for that clause only
+Clauses without any passage are "not covered" without calling the API.
+
+Privacy: with this step on, the draft's clauses and their passages are sent to the Claude API.
+
+Settings (.env): ANTHROPIC_API_KEY, LLM_MODEL, LLM_MAX_TOKENS, LLM_WORKERS.
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+__all__ = ["Assessment", "ClauseComparer", "CompareError", "LLMConfig", "STATUS_TEXT"]
+
+ENV_NAMES = {"model": "LLM_MODEL", "max_tokens": "LLM_MAX_TOKENS", "workers": "LLM_WORKERS"}
+# USD per million tokens (input, output), to estimate the cost of a review.
+# Check https://platform.claude.com/docs/en/models/opus-5-5/overview before relying on it.
+PRICES = {"claude-opus-5-5": (4.0, 20.0)}
+
+STATUS_TEXT = {
+    "consistent": "CONSISTENT with the knowledge base",
+    "deviates": "DEVIATES from the knowledge base",
+    "not_covered": "NOT COVERED by the knowledge base",
+    "needs_manual_review": "COULD NOT BE CHECKED - review manually",
+    "unavailable": "NOT AVAILABLE",
+}
+
+
+# ---------- Settings ----------
+
+@dataclass(frozen=True)
+class LLMConfig:
+    model: str = "claude-opus-5-5"
+    max_tokens: int = 8000          # includes Claude's thinking, which Opus 5.5 always uses
+    workers: int = 4                # clauses compared at the same time
+
+    def __post_init__(self) -> None:
+        if self.max_tokens < 1000:
+            raise ValueError(f"max_tokens must be 1000 or more, got {self.max_tokens}")
+        if not 1 <= self.workers <= 16:
+            raise ValueError(f"workers must be 1-16, got {self.workers}")
+
+    @classmethod
+    def from_env(cls, env_file: str | Path = ".env") -> LLMConfig:
+        from dotenv import load_dotenv
+        load_dotenv(env_file, override=False)
+        values: dict = {}
+        for name, var in ENV_NAMES.items():
+            raw = (os.environ.get(var) or "").strip()
+            if not raw:
+                continue
+            if name == "model":
+                values[name] = raw
+            elif raw.isdigit():
+                values[name] = int(raw)
+            else:
+                raise ValueError(f"{var} must be a whole number, got {raw!r}")
+        return cls(**values)
+
+
+class CompareError(RuntimeError):
+    """The comparison step cannot start (no API key, SDK missing)."""
+
+
+# ---------- What Claude must return (sent as a JSON schema) ----------
+
+class Difference(BaseModel):
+    topic: str = Field(description="What differs, in a few words, e.g. 'P1 response time'")
+    draft_says: str = Field(description="What the draft clause says on this point")
+    knowledge_base_says: str = Field(description="What the passage says on this point")
+    passage: int = Field(description="Number of the passage this comes from")
+
+
+class Quote(BaseModel):
+    passage: int = Field(description="Number of the passage")
+    quote: str = Field(description="Exact words copied from that passage, at most 30 words")
+
+
+class ClaudeAnswer(BaseModel):
+    status: Literal["consistent", "deviates", "not_covered"]
+    summary: str = Field(description="One or two plain sentences for a reader who is not a "
+                                     "lawyer or engineer")
+    differences: list[Difference] = Field(description="Concrete differences; empty if "
+                                                      "consistent or not covered")
+    evidence: list[Quote] = Field(description="Exact quotes supporting the answer")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _lowercase(cls, v):
+        # Structured outputs do not guarantee the capitalisation of enum values.
+        return v.strip().lower() if isinstance(v, str) else v
+
+
+# ---------- What the report gets (after checking) ----------
+
+@dataclass(frozen=True)
+class Assessment:
+    status: str                         # a key of STATUS_TEXT
+    summary: str
+    differences: list[Difference] = field(default_factory=list)
+    evidence: list[Quote] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)       # what the checks changed, and why
+    model: str = ""
+
+    @property
+    def label(self) -> str:
+        return STATUS_TEXT[self.status]
+
+
+SYSTEM = """You help Vestas contract reviewers. You compare ONE clause from a draft contract \
+with numbered passages found in Vestas' knowledge base (signed contracts, earlier versions, \
+technical documents, review comments).
+
+Use only the clause and the passages below - no outside knowledge, no assumptions.
+
+status:
+- "consistent": the passages cover the clause's subject and agree with it, including numbers, \
+deadlines, limits and obligations.
+- "deviates": the passages cover the same subject but differ in at least one concrete point \
+(a number, deadline, limit, scope, obligation or condition). List every difference.
+- "not_covered": none of the passages deals with what the clause requires.
+
+summary: one or two plain sentences a non-expert understands. Name the documents in words \
+(e.g. "the service terms"), not passage numbers.
+evidence: copy exact words from the passages (at most 30 words each) that support your answer. \
+Copy them character for character; never paraphrase inside a quote."""
+
+
+def _prompt(match) -> str:
+    lines = ["DRAFT CLAUSE", _clause_header(match.draft), match.draft.text, "",
+             "PASSAGES FROM THE KNOWLEDGE BASE"]
+    for i, hit in enumerate(match.hits, start=1):
+        m = hit.chunk.metadata
+        where = ", ".join(x for x in [m.source_file,
+                                      f"page {m.page_number}" if m.page_number else "",
+                                      f"clause {m.clause_id}" if m.clause_id else "",
+                                      m.doc_type.value.replace("_", " ")] if x)
+        lines += ["", f"[{i}] {where}", hit.chunk.text]
+    return "\n".join(lines)
+
+
+def _clause_header(chunk) -> str:
+    m = chunk.metadata
+    path = " > ".join(m.heading_path)
+    return f"({path})" if path else ""
+
+
+# ---------- Checks ----------
+
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
+                         "–": "-", "—": "-", " ": " "})
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.translate(_QUOTES)).strip().lower()
+
+
+def check(answer: ClaudeAnswer, match, model: str) -> Assessment:
+    """Keep only what can be verified against the passages."""
+    n = len(match.hits)
+    passages = [_norm(h.chunk.text) for h in match.hits]
+    notes: list[str] = []
+
+    evidence = []
+    for q in answer.evidence:
+        if not 1 <= q.passage <= n:
+            notes.append(f"quote from passage {q.passage} removed: there is no such passage")
+        elif not q.quote.strip() or _norm(q.quote.strip(" \"'")) not in passages[q.passage - 1]:
+            notes.append(f"quote removed: not found word for word in passage {q.passage}")
+        else:
+            evidence.append(q)
+    differences = []
+    for d in answer.differences:
+        if 1 <= d.passage <= n:
+            differences.append(d)
+        else:
+            notes.append(f"difference '{d.topic}' removed: passage {d.passage} does not exist")
+
+    status = answer.status.lower()
+    if status in ("consistent", "deviates") and not evidence:
+        notes.append("the AI answer could not be checked against the passages")
+        status = "needs_manual_review"
+    if status == "deviates" and not differences:
+        notes.append("the AI said the clause deviates but named no checkable difference")
+        status = "needs_manual_review"
+    return Assessment(status=status, summary=answer.summary.strip(), differences=differences,
+                      evidence=evidence, notes=notes, model=model)
+
+
+# ---------- Calling Claude ----------
+
+class ClauseComparer:
+    """Compares draft clauses with their passages through the Claude API.
+
+    client: pass a ready client (tests); normally one is created from ANTHROPIC_API_KEY.
+    """
+
+    def __init__(self, config: LLMConfig | None = None, *, client=None) -> None:
+        self.config = config or LLMConfig()
+        self._client = client or self._connect()
+        self._cache: dict[tuple, Assessment] = {}
+        self._lock = threading.Lock()
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+
+    @staticmethod
+    def _connect():
+        if not (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
+            raise CompareError("ANTHROPIC_API_KEY is not set: add it to .env (never commit "
+                               ".env) to use the AI comparison")
+        try:
+            import anthropic
+        except ImportError as exc:
+            raise CompareError("the anthropic package is not installed: "
+                               "pip install -e \".[claude]\"") from exc
+        return anthropic.Anthropic()
+
+    # --- public
+    def assess(self, match) -> Assessment:
+        if not match.hits:
+            return Assessment("not_covered", "No related text was found in the knowledge base.",
+                              model="(no AI call: nothing to compare)")
+        key = (match.draft.text, tuple(h.chunk.metadata.chunk_id for h in match.hits))
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        result = self._ask(match)
+        with self._lock:
+            self._cache[key] = result
+        return result
+
+    def assess_all(self, matches: Iterable) -> dict[str, Assessment]:
+        """{draft chunk id: assessment}, several clauses at a time."""
+        matches = list(matches)
+        with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
+            results = list(pool.map(self.assess, matches))
+        return {m.draft.metadata.chunk_id: a for m, a in zip(matches, results, strict=True)}
+
+    @property
+    def estimated_cost_usd(self) -> float | None:
+        price = PRICES.get(self.config.model)
+        if price is None:
+            return None
+        return (self.input_tokens * price[0] + self.output_tokens * price[1]) / 1_000_000
+
+    def ask(self, system: str, content: str, output_format):
+        """One structured call to Claude: (parsed answer, None) or (None, why it failed).
+        Shared by the clause comparison and the final report (report.py)."""
+        try:
+            response = self._client.messages.parse(
+                model=self.config.model, max_tokens=self.config.max_tokens, system=system,
+                messages=[{"role": "user", "content": content}], output_format=output_format)
+        except Exception as exc:                        # network, rate limit, bad key ...
+            return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})"
+        self._count(response)
+        stop = getattr(response, "stop_reason", None)
+        if stop == "refusal":
+            return None, "Claude declined to answer"
+        if stop == "max_tokens":
+            return None, "the answer was cut off: raise LLM_MAX_TOKENS"
+        parsed = getattr(response, "parsed_output", None)
+        if parsed is None:
+            return None, "the answer did not have the expected structure"
+        return parsed, None
+
+    # --- internals
+    def _ask(self, match) -> Assessment:
+        answer, problem = self.ask(SYSTEM, _prompt(match), ClaudeAnswer)
+        if answer is None:
+            return self._unavailable(problem)
+        return check(answer, match, self.config.model)
+
+    def _unavailable(self, reason: str) -> Assessment:
+        return Assessment("unavailable", reason, model=self.config.model)
+
+    def _count(self, response) -> None:
+        usage = getattr(response, "usage", None)
+        with self._lock:
+            self.calls += 1
+            if usage is not None:
+                self.input_tokens += getattr(usage, "input_tokens", 0) or 0
+                self.output_tokens += getattr(usage, "output_tokens", 0) or 0
