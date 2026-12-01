@@ -4,25 +4,25 @@ A draft can use any headings and any numbering, so neither keywords nor clause n
 decide its sections. The knowledge base, however, is labelled reliably: every knowledge-base
 chunk got its section from its folder's manifest. Those chunks are the examples.
 
-For each clause of the draft (one heading of the draft = one clause, with all its paragraphs,
-lists, table rows and image text):
-  1. The clause vector is the average of its chunks' vectors (the same vectors retrieval uses).
-  2. The NEIGHBOURS most similar knowledge-base passages are found (identical passages count
-     once). Each one votes for its section. Closer passages count much more: a passage's
-     weight is exp((its similarity - the best similarity) / TEMPERATURE), so the best passage
-     weighs 1 and one 0.05 less similar weighs about 0.37 (TEMPERATURE 0.05).
-  3. One more voter, "nothing close enough", weighs exp((MIN_SIMILARITY - best similarity)
+For each part of the draft (paragraph, list, table row, image text) ONE search of the whole
+knowledge base is made. The master agent reuses that same result as the section agents'
+candidates, so no part is searched twice.
+  1. Of the passages found, the NEIGHBOURS most similar team passages vote for their section
+     (identical passages count once). Closer passages count much more: a passage's weight is
+     exp((its similarity - the best similarity) / TEMPERATURE), so the best passage weighs 1
+     and one 0.05 less similar weighs about 0.37 (TEMPERATURE 0.05).
+  2. One more voter, "nothing close enough", weighs exp((MIN_SIMILARITY - best similarity)
      / TEMPERATURE): almost nothing when the best passage is clearly similar, a lot when even
      the best passage is weak. Without it, a clause unlike anything in the knowledge base
      would still get a high share for whichever team happens to be least unlike it.
      Confidence of a section = its share of all votes (0-1).
-  4. The section with the highest share wins. If that share is below GENERAL_BELOW (0.60),
+  3. A clause (one heading of the draft = one clause, with all its parts) combines its parts'
+     votes, each part weighted by how much it found; the clause is as close to the knowledge
+     base as its closest part. The section with the highest share wins. Below GENERAL_BELOW (0.60)
      the clause is "general" - and a general clause is compared with every section, so an
      uncertain clause is never left out of the review.
-
-Every chunk is also scored on its own. A part that clearly belongs elsewhere (its own best
-share >= GENERAL_BELOW, in another section) is reported, e.g. a sustainability annex listed
-in a schedules table.
+  4. A part that clearly belongs elsewhere (its own best share >= GENERAL_BELOW, in another
+     section) is noted, e.g. a sustainability annex listed in a schedules table.
 
 Settings (.env): CLASSIFY_GENERAL_BELOW=0.60, CLASSIFY_NEIGHBOURS=20,
 CLASSIFY_TEMPERATURE=0.05, CLASSIFY_MIN_SIMILARITY=0.70.
@@ -131,12 +131,6 @@ def clause_title(chunk: Chunk) -> str:
     return title or f"Untitled text (part {m.chunk_index + 1})"
 
 
-def _mean(vectors: Sequence[Sequence[float]]) -> list[float]:
-    total = [sum(xs) for xs in zip(*vectors, strict=True)]
-    norm = math.sqrt(sum(x * x for x in total)) or 1.0
-    return [x / norm for x in total]
-
-
 class SectionClassifier:
     """Votes of similar knowledge-base passages decide a draft clause's section."""
 
@@ -147,14 +141,28 @@ class SectionClassifier:
         self.doc_types = tuple(doc_types) if doc_types else \
             tuple(t for t in DocType if t != DocType.CONTRACT_DRAFT)
 
+    @property
+    def pool_size(self) -> int:
+        """Passages fetched per draft part: enough to vote AND to hand every section agent
+        its share of candidates."""
+        return max(self.config.neighbours * 2, 40)
+
     def scores(self, vector: Sequence[float], *, exclude_doc_id: str | None = None) -> Scores:
+        """Search, then vote (used to measure the classifier on the knowledge base)."""
         hits = self.store.search(list(vector), k=self.config.neighbours * 2,
                                  sections=TEAM_SECTIONS, doc_types=self.doc_types,
                                  exclude_doc_id=exclude_doc_id)
+        return self.vote(hits)
+
+    def vote(self, hits: Sequence) -> Scores:
+        """The section votes of a search result (best first). Passages of the knowledge base's
+        own General part do not vote; identical passages vote once."""
         voters, seen = [], set()
         for h in hits:
+            if h.chunk.metadata.section not in TEAM_SECTIONS:
+                continue
             text = " ".join(h.chunk.text.split()).lower()
-            if h.score <= 0 or text in seen:                   # duplicates vote once
+            if h.score <= 0 or text in seen:
                 continue
             seen.add(text)
             voters.append(h)
@@ -171,16 +179,35 @@ class SectionClassifier:
         return Scores({s: votes[s] / total for s in TEAM_SECTIONS}, len(voters),
                       nothing / total, top)
 
-    def classify(self, embedded) -> tuple[list, list[ClauseSection]]:
-        """embedded: EmbeddedChunk list of one draft, document order. Returns the chunks with
-        their section set (method semantic_similarity) and one decision per clause."""
+    def classify(self, embedded, *, exclude_contract_id: str | None = None,
+                 with_candidates: bool = False):
+        """embedded: EmbeddedChunk list of one draft, document order.
+
+        ONE search per draft part, over the whole knowledge base. Its result is used three
+        times: the part's votes, the clause's decision (the average of its parts' votes) and
+        - with with_candidates=True - the candidates handed to the section agents, so they
+        need no second vector search.
+
+        Returns (chunks with their section set, one decision per clause) and, with
+        with_candidates, also {chunk id: search hits}.
+        """
+        pools: dict[str, list] = {}
+        part_scores: dict[str, Scores] = {}
+        for e in embedded:
+            cid = e.chunk.metadata.chunk_id
+            pools[cid] = self.store.search(list(e.vector), k=self.pool_size,
+                                           doc_types=self.doc_types,
+                                           exclude_contract_id=exclude_contract_id)
+            part_scores[cid] = self.vote(pools[cid])
+
         groups: dict[tuple, list] = defaultdict(list)
         for e in embedded:
             groups[clause_key(e.chunk)].append(e)
         limit = self.config.general_below
         decisions: dict[tuple, ClauseSection] = {}
         for key, items in groups.items():
-            sc = self.scores(_mean([e.vector for e in items]))
+            parts = [part_scores[e.chunk.metadata.chunk_id] for e in items]
+            sc = _average(parts)
             best, confidence = sc.best
             if best is None:
                 section, reason = Section.GENERAL, "no similar passage in the knowledge base"
@@ -196,8 +223,8 @@ class SectionClassifier:
                 section, reason = best, f"{best.value} at {confidence:.2f}"
             stray = []
             if len(items) > 1:
-                for e in items:
-                    own, own_conf = self.scores(e.vector).best
+                for e, part in zip(items, parts, strict=True):
+                    own, own_conf = part.best
                     if own is not None and own != section and own_conf >= limit:
                         stray.append((e.chunk.metadata.chunk_id, own, own_conf))
             decisions[key] = ClauseSection(
@@ -216,7 +243,31 @@ class SectionClassifier:
                 "classification_confidence": round(d.confidence, 4)})
             relabelled.append(type(e)(e.chunk.model_copy(update={"metadata": meta}),
                                       e.vector, e.embedding_text))
+        if with_candidates:
+            return relabelled, list(decisions.values()), pools
         return relabelled, list(decisions.values())
+
+
+def _average(parts: Sequence[Scores]) -> Scores:
+    """A clause's votes from its parts' votes (one part: exactly its votes).
+
+    - Which team: the parts' team votes, each part weighted by how much it found
+      (1 - its "nothing close enough" share). A short table row that finds little cannot
+      outvote the paragraph above it that clearly matches.
+    - How findable: the clause is as close to the knowledge base as its closest part, so its
+      "nothing close enough" share is the smallest of its parts'.
+    """
+    if len(parts) == 1:
+        return parts[0]
+    weight = sum(1 - p.unmatched for p in parts)
+    tops = [p.top_similarity for p in parts if p.top_similarity is not None]
+    if weight <= 0:
+        return Scores(dict.fromkeys(TEAM_SECTIONS, 0.0), 0)
+    unmatched = min(p.unmatched for p in parts)
+    shares = {s: (1 - unmatched) * sum(p.shares.get(s, 0.0) for p in parts) / weight
+              for s in TEAM_SECTIONS}
+    return Scores(shares, max(p.voters for p in parts), unmatched,
+                  max(tops) if tops else None)
 
 
 # ---------- Text for the reports ----------
