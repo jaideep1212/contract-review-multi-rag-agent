@@ -6,6 +6,12 @@ Fixtures:
                           e-mail) for the parser tests; skipped if the format libraries
                           (installed with unstructured[all-docs]) are missing
 
+Opt-in tests (slow, downloading or paid) are marked @pytest.mark.opt_in("RUN_..."). They run
+only when that flag is 1 in the project's .env - not from environment variables:
+    RUN_HIRES=1   hi_res parsing of the sample contract (slow)
+    RUN_EMBED=1   the real bge-small model (downloads it once)
+    RUN_LLM=1     one real call to LLM_MODEL (costs a little; needs its API key in .env)
+
 Adds an opt-in dump of the chunks that tests create:
     pytest --dump-chunks                      -> logs/test_runs/chunks_<timestamp>.jsonl
     pytest --dump-chunks --dump-dir other/dir -> custom folder
@@ -24,6 +30,34 @@ from contract_review.common.models import Chunk
 DUMP_PATH_KEY = pytest.StashKey[Path]()
 
 TEST_DATA = Path(__file__).parent / "data"
+PROJECT_ENV = Path(__file__).resolve().parents[1] / ".env"
+OPT_IN_FLAGS = ("RUN_HIRES", "RUN_EMBED", "RUN_LLM")
+
+
+def env_flag(name: str) -> bool:
+    """A flag from the project's .env file: 1 / true / yes = on; missing or 0 = off."""
+    if not PROJECT_ENV.exists():
+        return False
+    from dotenv import dotenv_values
+    value = (dotenv_values(PROJECT_ENV).get(name) or "").strip().lower()
+    return value in ("1", "true", "yes")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "opt_in(flag, reason): run only when the flag is 1 in "
+                                       ".env (RUN_HIRES, RUN_EMBED, RUN_LLM)")
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    marker = item.get_closest_marker("opt_in")
+    if marker is None:
+        return
+    flag = marker.args[0]
+    if flag not in OPT_IN_FLAGS:
+        raise ValueError(f"unknown opt-in flag {flag!r}: use one of {', '.join(OPT_IN_FLAGS)}")
+    if not env_flag(flag):
+        reason = marker.kwargs.get("reason", "opt-in")
+        pytest.skip(f"{reason}: set {flag}=1 in .env to run")
 
 
 @pytest.fixture(scope="session")
