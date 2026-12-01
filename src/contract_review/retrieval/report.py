@@ -188,16 +188,27 @@ def _source(match, passage: int, where) -> str:
     return f"passage {passage}"
 
 
+def _apis(*models: str) -> str:
+    names = list(dict.fromkeys(api_name(m) for m in models))
+    return " and ".join(f"{n} API" for n in names)
+
+
 def render_report(review, groups: list[ClauseGroup], result: OverviewResult, *, model: str,
                   team_names: dict, where, retrieval_file: str | None = None,
                   usage_note: str | None = None, created: datetime | None = None,
-                  general_below: float = 0.60) -> str:
+                  general_below: float = 0.60, compare_model: str | None = None) -> str:
+    """model: wrote the overview; compare_model: compared the clauses (None = model)."""
     created = created or datetime.now()
+    compare_model = compare_model or model
     rule = "=" * WIDTH
     out = [rule, "CONTRACT DRAFT REVIEW - FINAL REPORT", rule,
            f"Draft:      {review.source_file}",
-           f"Created:    {created:%Y-%m-%d %H:%M}",
-           f"Written by: {model} (an AI model) from the retrieval results"]
+           f"Created:    {created:%Y-%m-%d %H:%M}"]
+    if compare_model == model:
+        out.append(f"Written by: {model} (an AI model) from the retrieval results")
+    else:
+        out += [f"Written by: {model} (summary) and {compare_model} (clause comparisons),",
+                "            AI models, from the retrieval results"]
     if retrieval_file:
         out += _wrap(f"Evidence:   {retrieval_file} (every passage found for every clause)", "",
                      " " * 12)
@@ -206,7 +217,7 @@ def render_report(review, groups: list[ClauseGroup], result: OverviewResult, *, 
                  "checked against the source documents where possible (quotes are verified "
                  "word for word), but it can still be wrong. A reviewer must confirm every "
                  "point before it is used. The draft's clauses and the matching passages were "
-                 f"sent to the {api_name(model)} API to write it.")
+                 f"sent to the {_apis(model, compare_model)} to write it.")
     out += ["", "WHAT THE RESULTS MEAN", "-" * WIDTH]
     for key in ("consistent", "deviates", "not_covered", "needs_manual_review"):
         meaning = {
