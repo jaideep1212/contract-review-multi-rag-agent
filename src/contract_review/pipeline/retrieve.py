@@ -6,8 +6,11 @@ clauses in the knowledge base.
                                          DraftReview: clause by clause, best matches first
 
 Rules:
-  - Same section: a service clause is compared with service clauses only. A draft chunk filed
-    as "general" (front matter, schedules) is compared with everything.
+  - The draft's sections are decided by meaning (classify.py): the knowledge-base passages
+    most similar to a clause vote for their team. Below CLASSIFY_GENERAL_BELOW confidence the
+    clause is "general". Headings, keywords and clause numbers of the draft decide nothing.
+  - Same section: a service clause is compared with service clauses only. A general clause
+    is compared with everything.
   - Table rows are searched one by one; the whole-table chunk is for display and is not used
     as a query (each row's matches would otherwise appear twice).
   - Drafts stay in memory: nothing about them is written. Reviews are cached in memory by the
@@ -32,7 +35,8 @@ from contract_review.common.models import (
 )
 
 from .chunk import ChunkConfig, chunk, new_run_id
-from .embed import Embedder
+from .classify import ClassifyConfig, ClauseSection, SectionClassifier
+from .embed import EmbeddedChunk, Embedder
 from .vector_store import SearchHit, VectorStore
 
 __all__ = ["ClauseMatches", "DraftReview", "RetrieveConfig", "Retriever"]
@@ -110,6 +114,7 @@ class DraftReview:
     run_id: str
     matches: list[ClauseMatches]         # document order
     warnings: list[str] = field(default_factory=list)   # from parsing the draft
+    sections: list[ClauseSection] = field(default_factory=list)   # one per clause, in order
 
     def by_clause(self) -> dict[str | None, list[ClauseMatches]]:
         """Matches grouped by clause number ("4.2" -> its chunks), in document order."""
@@ -134,7 +139,8 @@ class Retriever:
 
     def __init__(self, store: VectorStore, embedder: Embedder, *,
                  config: RetrieveConfig | None = None,
-                 chunk_config: ChunkConfig | None = None, parse_config=None) -> None:
+                 chunk_config: ChunkConfig | None = None, parse_config=None,
+                 classify_config: ClassifyConfig | None = None) -> None:
         if store.model_name != embedder.model_name:
             raise ValueError(f"store was built with {store.model_name}, embedder uses "
                              f"{embedder.model_name}")
@@ -143,6 +149,7 @@ class Retriever:
         self.config = config or RetrieveConfig()
         self.chunk_config = chunk_config or ChunkConfig()
         self.parse_config = parse_config
+        self.classifier = SectionClassifier(store, classify_config, self.config.doc_types)
         self._cache: OrderedDict[str, DraftReview] = OrderedDict()
 
     # --- drafts
@@ -172,9 +179,11 @@ class Retriever:
         run_id = new_run_id()
         queries = [c for c in chunk(doc, run_id=run_id, config=self.chunk_config)
                    if c.metadata.element_type in QUERY_TYPES]
-        matches = self.search_chunks(queries, exclude_contract_id=exclude_contract_id)
+        embedded = self.embedder.embed_chunks(queries)           # persist=False: memory only
+        embedded, sections = self.classifier.classify(embedded)
+        matches = self._search(embedded, exclude_contract_id)
         review = DraftReview(doc_id=doc.doc_id, source_file=doc.source_file, run_id=run_id,
-                             matches=matches, warnings=list(doc.warnings))
+                             matches=matches, warnings=list(doc.warnings), sections=sections)
         if self.config.cache_size:
             self._cache[key] = review
             while len(self._cache) > self.config.cache_size:
@@ -183,9 +192,13 @@ class Retriever:
 
     def search_chunks(self, chunks: Iterable[Chunk], *,
                       exclude_contract_id: str | None = None) -> list[ClauseMatches]:
-        """Matches for chunks that are already cut (embedded in memory only)."""
-        chunks = list(chunks)
-        embedded = self.embedder.embed_chunks(chunks)            # persist=False: memory only
+        """Matches for chunks that are already cut, using the section they carry (embedded in
+        memory only)."""
+        embedded = self.embedder.embed_chunks(list(chunks))     # persist=False: memory only
+        return self._search(embedded, exclude_contract_id)
+
+    def _search(self, embedded: list[EmbeddedChunk],
+                exclude_contract_id: str | None) -> list[ClauseMatches]:
         out = []
         for e in embedded:
             section = e.chunk.metadata.section
