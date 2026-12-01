@@ -14,6 +14,7 @@ import pytest
 np = pytest.importorskip("numpy")   # installed with sentence-transformers / qdrant-client
 pytest.importorskip("qdrant_client")
 
+from contract_review.agents.master_agent import MasterAgent as Retriever  # noqa: E402
 from contract_review.common.models import (  # noqa: E402
     DocType,
     ElementType,
@@ -25,7 +26,7 @@ from contract_review.common.models import (  # noqa: E402
 )
 from contract_review.pipeline.chunk import chunk  # noqa: E402
 from contract_review.pipeline.embed import EmbedConfig, Embedder  # noqa: E402
-from contract_review.pipeline.retrieve import ENV_NAMES, RetrieveConfig, Retriever  # noqa: E402
+from contract_review.pipeline.retrieve import ENV_NAMES, RetrieveConfig  # noqa: E402
 from contract_review.pipeline.vector_store import VectorStore, VectorStoreConfig  # noqa: E402
 
 DIM = 64
@@ -274,6 +275,17 @@ def test_from_env(env):
                    "RETRIEVE_CACHE_SIZE=4\n")
     cfg = RetrieveConfig.from_env(env)
     assert (cfg.top_k, cfg.min_score, cfg.same_section, cfg.cache_size) == (3, 0.4, False, 4)
+
+
+def test_hybrid_settings_from_env(env):
+    env.write_text("RETRIEVE_HYBRID=false\nRETRIEVE_PREFETCH=30\n")
+    cfg = RetrieveConfig.from_env(env)
+    assert (cfg.hybrid, cfg.prefetch) == (False, 30)
+    import os
+    os.environ.pop("RETRIEVE_HYBRID", None)            # the first file set it
+    env.write_text("RETRIEVE_HYBRID=maybe\n")
+    with pytest.raises(ValueError, match="RETRIEVE_HYBRID must be true or false"):
+        RetrieveConfig.from_env(env)
 
 
 @pytest.mark.parametrize(("line", "message"), [
