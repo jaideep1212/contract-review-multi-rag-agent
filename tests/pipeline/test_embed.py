@@ -2,7 +2,7 @@
 
 Most tests use a small fake model (8-dimensional, deterministic, counts its calls): the
 logic is checked exactly, offline, in a fraction of a second. The real bge-small test is
-opt-in (RUN_EMBED=1): it downloads the model on first use.
+opt-in (RUN_EMBED=1 in .env): it downloads the model on first use.
 """
 import hashlib
 import math
@@ -259,7 +259,7 @@ def test_huggingface_telemetry_is_off():
 
 # ---------- The real model (opt-in) ----------
 
-@pytest.mark.skipif(not os.environ.get("RUN_EMBED"), reason="downloads bge-small: RUN_EMBED=1")
+@pytest.mark.opt_in("RUN_EMBED", reason="downloads bge-small")
 def test_real_model_finds_the_similar_clause():
     e = Embedder(EmbedConfig())
     assert e.dimension == 384
