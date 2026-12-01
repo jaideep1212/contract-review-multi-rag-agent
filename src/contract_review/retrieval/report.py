@@ -1,0 +1,310 @@
+"""report.py - the final review report, written by Claude from the retrieval results.
+
+    retrieval results (review.py, *_retrieval_*.txt)
+          │  for every draft clause: the passages found, with scores
+          ▼
+    compare.py   Claude compares each clause with its passages; code verifies the quotes
+          ▼
+    report.py    Claude writes the overview (executive summary, team summaries, priorities)
+                 from the VERIFIED clause results only; code checks it and lays out the file
+          ▼
+    final report (*_report_*.txt)
+
+What Claude writes: the executive summary, one summary per team, the "review first" list with
+reasons, and (through compare.py) the assessment of every clause. What code adds: the layout,
+the counts, the sources of every quote (file, page), and the checks:
+  - the overview is built from the verified clause results, never from raw passages, so it
+    cannot bring in facts the clause checks did not confirm
+  - every clause on the priority list must exist (Claude refers to them by id: C1, C2, ...)
+  - if the overview call fails, the report still has every clause; it says what is missing
+
+Paragraphs of one clause are shown together under that clause (not repeated per paragraph).
+"""
+from __future__ import annotations
+
+import textwrap
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from contract_review.common.models import Section
+from contract_review.pipeline.classify import render_sections
+
+from .compare import STATUS_TEXT, Assessment
+
+__all__ = ["ClauseGroup", "Overview", "group_clauses", "render_report", "write_overview"]
+
+WIDTH = 100
+STATUS_ORDER = ["deviates", "needs_manual_review", "not_covered", "unavailable", "consistent"]
+STATUS_HEADINGS = {
+    "deviates": "Clauses that DEVIATE from the knowledge base",
+    "needs_manual_review": "Clauses the AI result COULD NOT BE CHECKED for - review manually",
+    "not_covered": "Clauses NOT COVERED by the knowledge base",
+    "unavailable": "Clauses without an AI result",
+    "consistent": "Clauses CONSISTENT with the knowledge base",
+}
+STATUS_COUNT_WORDS = {"deviates": "deviate", "needs_manual_review": "could not be checked",
+                      "not_covered": "not covered", "unavailable": "without AI result",
+                      "consistent": "consistent"}
+TEAM_KEYS = ("legal", "manufacturing", "service", "sustainability", "general")
+
+
+# ---------- Grouping paragraphs into clauses ----------
+
+@dataclass
+class ClauseGroup:
+    """One clause of the draft: all its checked paragraphs / table rows, in draft order."""
+    id: str                                   # C1, C2, ... - how Claude refers to it
+    team: Section
+    name: str                                 # "Clause 4.2 - Service Levels"
+    parts: list = field(default_factory=list)  # [(ClauseMatches, Assessment)]
+
+    @property
+    def status(self) -> str:
+        """The most important status among its parts (deviates first)."""
+        statuses = {a.status for _, a in self.parts}
+        return next(s for s in STATUS_ORDER if s in statuses)
+
+
+def group_clauses(teams, assessments: dict, clause_name, team_order) -> list[ClauseGroup]:
+    """teams: [(section, [ClauseMatches...])] from review.py, in team and draft order."""
+    groups: list[ClauseGroup] = []
+    by_key: dict[tuple, ClauseGroup] = {}
+    for section, matches in teams:
+        for m in matches:
+            a = assessments.get(m.draft.metadata.chunk_id)
+            if a is None:
+                continue
+            name = clause_name(m).replace(" (one row of a table)", "")
+            key = (section, name)
+            if key not in by_key:
+                by_key[key] = ClauseGroup(id=f"C{len(groups) + 1}", team=section, name=name)
+                groups.append(by_key[key])
+            by_key[key].parts.append((m, a))
+    return groups
+
+
+# ---------- What Claude writes for the overview (sent as a JSON schema) ----------
+
+class TeamSummary(BaseModel):
+    team: Literal["legal", "manufacturing", "service", "sustainability", "general"]
+    summary: str = Field(description="Two to four plain sentences for that team")
+
+    @field_validator("team", mode="before")
+    @classmethod
+    def _lowercase(cls, v):
+        return v.strip().lower() if isinstance(v, str) else v
+
+
+class Priority(BaseModel):
+    clause_id: str = Field(description="The clause id from the list, e.g. C3")
+    reason: str = Field(description="One plain sentence: why a reviewer should look first")
+
+
+class Overview(BaseModel):
+    executive_summary: str = Field(description="One short paragraph for a manager who is not a "
+                                               "lawyer or engineer")
+    teams: list[TeamSummary]
+    priorities: list[Priority] = Field(description="At most 10 clauses, most important first")
+
+
+OVERVIEW_SYSTEM = """You write the overview of a contract review report for Vestas. You get the \
+results of a clause-by-clause comparison of a draft contract with Vestas' knowledge base. \
+Every result was already checked against the source documents.
+
+Use ONLY these results - no outside knowledge, no new facts, no legal advice. Write for readers \
+who are not lawyers or engineers: plain words, no jargon, no mention of "passages", "scores" or \
+"AI".
+
+executive_summary: what the draft looks like overall against the knowledge base - where it \
+deviates, what is not covered, what is consistent.
+teams: one entry for every team that has clauses.
+priorities: the clauses a reviewer should look at first (deviations with real impact such as \
+response times, liability, deadlines; then clauses that could not be checked), each with a \
+one-sentence reason. Refer to clauses only by their id (C1, C2, ...)."""
+
+
+def _overview_prompt(groups: list[ClauseGroup]) -> str:
+    lines = ["CLAUSE RESULTS"]
+    for g in groups:
+        lines += ["", f"{g.id} | team: {g.team.value} | {g.name} | overall: "
+                      f"{STATUS_TEXT[g.status]}"]
+        for _, a in g.parts:
+            lines.append(f"- {STATUS_TEXT[a.status]}: {a.summary}")
+            lines += [f"  difference - {d.topic}: draft \"{d.draft_says}\"; knowledge base "
+                      f"\"{d.knowledge_base_says}\"" for d in a.differences]
+    return "\n".join(lines)
+
+
+@dataclass
+class OverviewResult:
+    overview: Overview | None
+    problem: str | None = None                # why there is no overview
+    notes: list[str] = field(default_factory=list)
+
+
+def write_overview(comparer, groups: list[ClauseGroup]) -> OverviewResult:
+    """One Claude call; the answer is checked before it is used."""
+    if not groups:
+        return OverviewResult(None, "there were no clause results to summarise")
+    parsed, problem = comparer.ask(OVERVIEW_SYSTEM, _overview_prompt(groups), Overview)
+    if parsed is None:
+        return OverviewResult(None, problem)
+    known = {g.id for g in groups}
+    notes, priorities, seen = [], [], set()
+    for p in parsed.priorities:
+        cid = p.clause_id.strip().upper()
+        if cid not in known:
+            notes.append(f"priority for unknown clause '{p.clause_id}' removed")
+        elif cid not in seen:
+            seen.add(cid)
+            priorities.append(p.model_copy(update={"clause_id": cid}))
+    if len(priorities) > 10:
+        notes.append(f"priority list shortened from {len(priorities)} to 10")
+        priorities = priorities[:10]
+    teams_present = {g.team.value for g in groups}
+    team_entries = [t for t in parsed.teams if t.team in teams_present]
+    overview = parsed.model_copy(update={"priorities": priorities, "teams": team_entries})
+    return OverviewResult(overview, None, notes)
+
+
+# ---------- Layout ----------
+
+def _wrap(text: str, indent: str = "", sub: str | None = None) -> list[str]:
+    return textwrap.wrap(" ".join(text.split()), width=WIDTH, initial_indent=indent,
+                         subsequent_indent=indent if sub is None else sub) or [indent]
+
+
+def _excerpt(text: str, limit: int = 300) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _source(match, passage: int, where) -> str:
+    if 1 <= passage <= len(match.hits):
+        return where(match.hits[passage - 1])
+    return f"passage {passage}"
+
+
+def render_report(review, groups: list[ClauseGroup], result: OverviewResult, *, model: str,
+                  team_names: dict, where, retrieval_file: str | None = None,
+                  usage_note: str | None = None, created: datetime | None = None,
+                  general_below: float = 0.60) -> str:
+    created = created or datetime.now()
+    rule = "=" * WIDTH
+    out = [rule, "CONTRACT DRAFT REVIEW - FINAL REPORT", rule,
+           f"Draft:      {review.source_file}",
+           f"Created:    {created:%Y-%m-%d %H:%M}",
+           f"Written by: {model} (an AI model) from the retrieval results"]
+    if retrieval_file:
+        out += _wrap(f"Evidence:   {retrieval_file} (every passage found for every clause)", "",
+                     " " * 12)
+    out += [""]
+    out += _wrap("Everything in this report is a suggestion written by an AI model. It was "
+                 "checked against the source documents where possible (quotes are verified "
+                 "word for word), but it can still be wrong. A reviewer must confirm every "
+                 "point before it is used. The draft's clauses and the matching passages were "
+                 "sent to the Claude API to write it.")
+    out += ["", "WHAT THE RESULTS MEAN", "-" * WIDTH]
+    for key in ("consistent", "deviates", "not_covered", "needs_manual_review"):
+        meaning = {
+            "consistent": "the knowledge base says the same, including numbers and deadlines.",
+            "deviates": "the knowledge base covers the same subject but differs in a concrete "
+                        "point (a number, deadline, limit or obligation).",
+            "not_covered": "the knowledge base does not deal with what the clause requires.",
+            "needs_manual_review": "the AI's answer could not be verified against the "
+                                   "documents.",
+        }[key]
+        out += _wrap(f"{STATUS_TEXT[key]}: {meaning}", "  ", "      ")
+
+    ov = result.overview
+    out += ["", "EXECUTIVE SUMMARY", "-" * WIDTH]
+    out += _wrap(ov.executive_summary) if ov else _wrap(
+        f"Not available: {result.problem}. The clause results below are complete.")
+
+    by_id = {g.id: g for g in groups}
+    out += ["", "REVIEW FIRST", "-" * WIDTH]
+    if ov and ov.priorities:
+        for i, p in enumerate(ov.priorities, start=1):
+            g = by_id[p.clause_id]
+            out += _wrap(f"{i}. {g.name} ({team_names[g.team]}) - {STATUS_TEXT[g.status]}",
+                         "  ", "     ")
+            out += _wrap(p.reason, "     ")
+    else:
+        first = [g for g in groups if g.status in ("deviates", "needs_manual_review")]
+        out += [f"  - {g.name} ({team_names[g.team]}) - {STATUS_TEXT[g.status]}"
+                for g in first] or ["  Nothing stands out."]
+
+    out += ["", "NOT FOUND IN THE KNOWLEDGE BASE", "-" * WIDTH]
+    out += _wrap("Parts of the draft that no document in the knowledge base deals with. There "
+                 "is nothing to compare them with, so they need a reviewer's judgement.")
+    missing = [(g, m, a) for g in groups for m, a in g.parts if a.status == "not_covered"]
+    if not missing:
+        out += ["", "  None: every part of the draft is dealt with somewhere in the knowledge "
+                    "base."]
+    for team in team_names:
+        mine = [(g, m, a) for g, m, a in missing if g.team == team]
+        if mine:
+            out += ["", f"  {team_names[team]} ({len(mine)}):"]
+        for g, m, a in mine:
+            kind = " (table row)" if m.draft.metadata.element_type.value == "table_row" else ""
+            out += _wrap(f"- {g.name}{kind}: \"{_excerpt(m.draft.text, 160)}\"", "    ",
+                         "      ")
+            out += _wrap(a.summary, "      ")
+
+    if getattr(review, "sections", None):
+        out += [""] + render_sections(review.sections, team_names, general_below, WIDTH)
+
+    out += ["", "SUMMARY BY TEAM", "-" * WIDTH]
+    team_text = {t.team: t.summary for t in ov.teams} if ov else {}
+    for team in [t for t in team_names if any(g.team == t for g in groups)]:
+        mine = [g for g in groups if g.team == team]
+        counts = ", ".join(f"{sum(g.status == s for g in mine)} {STATUS_COUNT_WORDS[s]}"
+                           for s in STATUS_ORDER if any(g.status == s for g in mine))
+        out += _wrap(f"{team_names[team]}: {len(mine)} clause(s) - {counts}.", "  ")
+        if team.value in team_text:
+            out += _wrap(team_text[team.value], "      ")
+
+    for team in [t for t in team_names if any(g.team == t for g in groups)]:
+        out += ["", rule, team_names[team].upper(), rule]
+        if team.value in team_text:
+            out += [""] + _wrap(team_text[team.value])
+        for status in STATUS_ORDER:
+            mine = [g for g in groups if g.team == team and g.status == status]
+            if not mine:
+                continue
+            out += ["", STATUS_HEADINGS[status], "-" * len(STATUS_HEADINGS[status])]
+            for g in mine:
+                out += [""] + _wrap(f"{g.name}", "")
+                for m, a in g.parts:
+                    out += _clause_part(m, a, len(g.parts) > 1, where)
+    if result.notes:
+        out += ["", "Checks on the overview:"] + [ln for n in result.notes
+                                                 for ln in _wrap(f"- {n}", "  ")]
+    if usage_note:
+        out += ["", "-" * WIDTH] + _wrap(f"AI usage: {usage_note}")
+    return "\n".join(out) + "\n"
+
+
+def _clause_part(match, a: Assessment, several: bool, where) -> list[str]:
+    out = []
+    kind = "Table row" if match.draft.metadata.element_type.value == "table_row" else "Text"
+    if several:
+        out += _wrap(f"{kind}: \"{_excerpt(match.draft.text, 200)}\"", "  * ", "    ")
+        indent = "    "
+    else:
+        out += _wrap(f"Draft: \"{_excerpt(match.draft.text)}\"", "  ", "  ")
+        indent = "  "
+    out += _wrap(f"{STATUS_TEXT[a.status]}. {a.summary}", indent)
+    for d in a.differences:
+        out += _wrap(f"- {d.topic}: the draft says \"{d.draft_says}\"; the knowledge base says "
+                     f"\"{d.knowledge_base_says}\" ({_source(match, d.passage, where)})",
+                     indent + "  ", indent + "    ")
+    for q in a.evidence:
+        out += _wrap(f"Quote: \"{q.quote}\" ({_source(match, q.passage, where)})",
+                     indent + "  ", indent + "    ")
+    for n in a.notes:
+        out += _wrap(f"(check: {n})", indent + "  ")
+    return out
