@@ -4,7 +4,6 @@ Part 1 replaces unstructured with a stand-in returning fixed elements: IDs, imag
 heading context and errors are checked exactly, without unstructured installed.
 Part 2 parses the sample contract end to end with unstructured.
 """
-import os
 import shutil
 from pathlib import Path
 
@@ -187,7 +186,7 @@ def test_contract_end_to_end_fast(contract_draft_pdf):
     assert any("not extracted as grids" in w for w in doc.warnings)      # fast mode
 
 
-@pytest.mark.skipif(not os.environ.get("RUN_HIRES"), reason="slow: set RUN_HIRES=1 to run")
+@pytest.mark.opt_in("RUN_HIRES", reason="slow hi_res parsing")
 def test_contract_end_to_end_hi_res(contract_draft_pdf):
     _unstructured()
     doc = parse(contract_draft_pdf, DRAFT)
