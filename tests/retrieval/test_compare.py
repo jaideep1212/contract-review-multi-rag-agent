@@ -317,6 +317,16 @@ def test_missing_api_key_is_explained(env):
         ClauseComparer(LLMConfig(model="gpt-6.2-astra"))
 
 
+def test_compare_model_from_env(env):
+    env.write_text("LLM_MODEL=gpt-6.2-astra\nLLM_COMPARE_MODEL=gpt-6.2-sol\n")
+    c = LLMConfig.from_env(env)
+    assert (c.model, c.compare_model) == ("gpt-6.2-astra", "gpt-6.2-sol")
+    assert c.for_comparison().model == "gpt-6.2-sol"
+    assert LLMConfig(model="gpt-6.2-astra").for_comparison().model == "gpt-6.2-astra"
+    with pytest.raises(ValueError, match="use an OpenAI"):
+        LLMConfig(model="gpt-6.2-astra", compare_model="llama-4")
+
+
 def test_effort_from_env(env):
     env.write_text("LLM_MODEL=gpt-6.2-astra\nLLM_REASONING_EFFORT=High\n")
     c = LLMConfig.from_env(env)
