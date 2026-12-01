@@ -1,0 +1,360 @@
+"""retrieval/compare.py: Claude compares a clause with its passages; code checks the answer.
+
+A fake client returns prepared answers, so no API key, network or cost is involved.
+The real API test is opt-in: RUN_LLM=1 in .env, plus the API key of LLM_MODEL.
+"""
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from contract_review.common.models import Chunk as ChunkModel
+from contract_review.common.models import (
+    ClassificationMethod,
+    DocType,
+    ElementType,
+    Section,
+)
+from contract_review.pipeline.retrieve import ClauseMatches
+from contract_review.pipeline.vector_store import SearchHit
+from contract_review.retrieval.compare import (
+    ENV_NAMES,
+    SYSTEM,
+    Assessment,
+    ClaudeAnswer,
+    ClauseComparer,
+    CompareError,
+    Difference,
+    LLMConfig,
+    Quote,
+    check,
+)
+
+SERVICE = ["4 Service Terms", "4.2 Service Levels"]
+
+
+def chunk(text, index=0, doc_type=DocType.TECHNICAL_DOC, source="Service terms/terms.pdf"):
+    return ChunkModel.create(
+        text, doc_id=source, chunk_index=index, source_file=source, doc_type=doc_type,
+        section=Section.SERVICE, classification_method=ClassificationMethod.DOCUMENT_MAPPING,
+        classification_confidence=1.0, clause_id="4.2", heading_path=SERVICE,
+        element_type=ElementType.TEXT, page_number=4, run_id="r")
+
+
+DRAFT = chunk("The Supplier shall respond to P1 incidents within two hours.",
+              doc_type=DocType.CONTRACT_DRAFT, source="draft.pdf")
+P1 = chunk("The Supplier shall respond to P1 incidents within one hour of notification.", 1)
+CREDITS = chunk("Service credits are capped at 10 % of the monthly fee.", 2)
+MATCH = ClauseMatches(DRAFT, [SearchHit(P1, 0.92), SearchHit(CREDITS, 0.61)])
+
+
+def answer(status="deviates", **kw):
+    data = {"status": status, "summary": "The draft allows two hours; the terms require one.",
+            "differences": [Difference(topic="P1 response time", draft_says="two hours",
+                                       knowledge_base_says="one hour", passage=1)],
+            "evidence": [Quote(passage=1, quote="respond to P1 incidents within one hour")]}
+    data.update(kw)
+    return ClaudeAnswer(**data)
+
+
+class FakeClient:
+    """Mimics anthropic.Anthropic().messages.parse(...)."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.messages = self
+
+    def parse(self, **kw):
+        self.requests.append(kw)
+        r = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def reply(parsed=None, stop="end_turn", tokens=(1200, 300)):
+    return SimpleNamespace(parsed_output=parsed, stop_reason=stop,
+                           usage=SimpleNamespace(input_tokens=tokens[0], output_tokens=tokens[1]))
+
+
+def comparer(*responses, **config):
+    return ClauseComparer(LLMConfig(**config), client=FakeClient(*responses))
+
+
+# ---------- What is sent ----------
+
+def test_request_contains_clause_numbered_passages_and_schema():
+    c = comparer(reply(answer()))
+    c.assess(MATCH)
+    req = c._client.requests[0]
+    assert req["model"] == "claude-opus-5-5" and req["output_format"] is ClaudeAnswer
+    assert req["system"] == SYSTEM
+    text = req["messages"][0]["content"]
+    assert "DRAFT CLAUSE\n(4 Service Terms > 4.2 Service Levels)\nThe Supplier shall respond" \
+        in text
+    assert "[1] Service terms/terms.pdf, page 4, clause 4.2, technical doc\nThe Supplier" in text
+    assert "[2] " in text and "Service credits are capped" in text
+
+
+def test_instructions_forbid_outside_knowledge_and_paraphrased_quotes():
+    assert "no outside knowledge" in SYSTEM and "never paraphrase inside a quote" in SYSTEM
+
+
+# ---------- Checking the answer ----------
+
+def test_checked_deviation_is_kept():
+    a = comparer(reply(answer())).assess(MATCH)
+    assert a.status == "deviates" and a.label == "DEVIATES from the knowledge base"
+    assert a.differences[0].topic == "P1 response time" and a.notes == []
+
+
+def test_quote_must_appear_in_its_passage():
+    bad = answer(status="consistent", differences=[],
+                 evidence=[Quote(passage=1, quote="respond within thirty minutes")])
+    a = check(bad, MATCH, "m")
+    assert a.status == "needs_manual_review" and a.evidence == []
+    assert "not found word for word in passage 1" in a.notes[0]
+
+
+def test_quote_from_the_wrong_passage_is_removed():
+    a = check(answer(evidence=[Quote(passage=2, quote="respond to P1 incidents within one "
+                                                       "hour")]), MATCH, "m")
+    assert a.status == "needs_manual_review"
+
+
+def test_quote_matching_ignores_case_spacing_and_curly_quotes():
+    q = Quote(passage=2, quote="Service  credits are CAPPED at 10 % of the monthly fee")
+    a = check(answer(status="consistent", differences=[], evidence=[q]), MATCH, "m")
+    assert a.status == "consistent" and a.evidence == [q]
+
+
+def test_unknown_passage_numbers_are_removed():
+    a = check(answer(evidence=[Quote(passage=7, quote="x")],
+                     differences=[Difference(topic="t", draft_says="a", knowledge_base_says="b",
+                                             passage=9)]), MATCH, "m")
+    assert a.status == "needs_manual_review"
+    assert any("passage 7" in n for n in a.notes) and any("passage 9" in n for n in a.notes)
+
+
+def test_deviation_without_any_difference_cannot_stand():
+    a = check(answer(differences=[]), MATCH, "m")
+    assert a.status == "needs_manual_review"
+    assert "named no checkable difference" in a.notes[-1]
+
+
+def test_not_covered_needs_no_quotes():
+    a = check(answer(status="not_covered", differences=[], evidence=[],
+                     summary="The passages are about other subjects."), MATCH, "m")
+    assert a.status == "not_covered" and a.notes == []
+
+
+@pytest.mark.parametrize("raw", ["Deviates", "DEVIATES", " deviates "])
+def test_status_capitalisation_does_not_matter(raw):
+    # Capitalisation of enum values is not guaranteed by structured outputs.
+    parsed = ClaudeAnswer.model_validate({**answer().model_dump(), "status": raw})
+    assert check(parsed, MATCH, "m").status == "deviates"
+
+
+def test_unknown_status_is_still_refused():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        ClaudeAnswer.model_validate({**answer().model_dump(), "status": "probably fine"})
+
+
+def test_schema_sent_to_claude_lists_the_three_statuses():
+    schema = ClaudeAnswer.model_json_schema()
+    assert schema["properties"]["status"]["enum"] == ["consistent", "deviates", "not_covered"]
+    assert "reasoning" not in str(schema).lower()      # can trigger a refusal
+
+
+# ---------- When the API does not deliver ----------
+
+def test_no_passages_means_no_api_call():
+    c = comparer(reply(answer()))
+    a = c.assess(ClauseMatches(DRAFT, []))
+    assert a.status == "not_covered" and c._client.requests == [] and c.calls == 0
+
+
+@pytest.mark.parametrize(("response", "reason"), [
+    (reply(answer(), stop="refusal"), "the model declined to answer"),
+    (reply(None, stop="max_tokens"), "raise LLM_MAX_TOKENS"),
+    (reply(None), "expected structure"),
+    (ConnectionError("network down"), "the API call failed (ConnectionError: network down)"),
+])
+def test_failures_mark_only_that_clause_unavailable(response, reason):
+    a = comparer(response).assess(MATCH)
+    assert a.status == "unavailable" and reason in a.summary
+
+
+# ---------- Several clauses, cache, cost ----------
+
+def test_all_clauses_by_chunk_id_and_identical_clauses_cached():
+    c = comparer(reply(answer()), workers=3)
+    other = ClauseMatches(chunk("Spare parts are stocked for ten years.", 5,
+                                doc_type=DocType.CONTRACT_DRAFT, source="draft.pdf"),
+                          [SearchHit(CREDITS, 0.5)])
+    out = c.assess_all([MATCH, other, MATCH])
+    assert set(out) == {DRAFT.metadata.chunk_id, other.draft.metadata.chunk_id}
+    assert c.calls == 2                                         # MATCH asked once
+
+
+def test_token_count_and_cost():
+    c = comparer(reply(answer(), tokens=(10_000, 2_000)))
+    c.assess(MATCH)
+    assert (c.input_tokens, c.output_tokens) == (10_000, 2_000)
+    assert c.estimated_cost_usd == pytest.approx(10_000 * 4 / 1e6 + 2_000 * 20 / 1e6)
+    assert comparer(reply(answer()), model="claude-unpriced").estimated_cost_usd is None
+
+
+# ---------- OpenAI (gpt-...) ----------
+
+class FakeOpenAI:
+    """Mimics openai.OpenAI().responses.parse(...)."""
+    def __init__(self, response):
+        self.response, self.requests, self.responses = response, [], self
+
+    def parse(self, **kw):
+        self.requests.append(kw)
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+def openai_reply(parsed=None, status="completed", reason=None, refusal=False,
+                 tokens=(1500, 400)):
+    content = [SimpleNamespace(type="refusal", refusal="no")] if refusal else \
+        [SimpleNamespace(type="output_text", text="{}")]
+    return SimpleNamespace(
+        output_parsed=parsed, status=status,
+        incomplete_details=SimpleNamespace(reason=reason) if reason else None,
+        output=[SimpleNamespace(type="reasoning", content=None),
+                SimpleNamespace(type="message", content=content)],
+        usage=SimpleNamespace(input_tokens=tokens[0], output_tokens=tokens[1]))
+
+
+def gpt(response, **config):
+    client = FakeOpenAI(response)
+    return ClauseComparer(LLMConfig(model="gpt-6.2-astra", **config), client=client), client
+
+
+def test_provider_follows_the_model_name():
+    from contract_review.retrieval.compare import api_name, provider_for
+    assert provider_for("gpt-6.2-astra") == "openai"
+    assert provider_for("claude-opus-5-5") == "anthropic"
+    assert api_name("gpt-6.2-astra") == "OpenAI"
+    with pytest.raises(ValueError, match="use an OpenAI 'gpt-...' or an Anthropic"):
+        LLMConfig(model="llama-4")
+
+
+def test_openai_request_is_structured_and_not_stored():
+    c, client = gpt(openai_reply(answer()), reasoning_effort="high")
+    c.assess(MATCH)
+    (kw,) = client.requests
+    assert kw["model"] == "gpt-6.2-astra" and kw["instructions"] == SYSTEM
+    assert kw["text_format"] is ClaudeAnswer and kw["max_output_tokens"] == 8000
+    assert kw["store"] is False and kw["reasoning"] == {"effort": "high"}
+    assert "[1] Service terms/terms.pdf, page 4" in kw["input"][0]["content"]
+
+
+def test_openai_default_effort_is_not_sent():
+    c, client = gpt(openai_reply(answer()))
+    c.assess(MATCH)
+    assert "reasoning" not in client.requests[0]
+
+
+def test_openai_answer_is_checked_like_claudes():
+    c, _ = gpt(openai_reply(answer()))
+    a = c.assess(MATCH)
+    assert a.status == "deviates" and a.model == "gpt-6.2-astra"
+    bad = answer(evidence=[Quote(passage=1, quote="made up words")])
+    assert gpt(openai_reply(bad))[0].assess(MATCH).status == "needs_manual_review"
+
+
+@pytest.mark.parametrize("response, reason", [
+    (openai_reply(answer(), refusal=True), "the model declined to answer"),
+    (openai_reply(None, status="incomplete", reason="max_output_tokens"),
+     "raise LLM_MAX_TOKENS"),
+    (openai_reply(None, status="incomplete", reason="content_filter"),
+     "the answer was incomplete (content_filter)"),
+    (openai_reply(None), "expected structure"),
+    (TimeoutError("slow"), "the API call failed (TimeoutError: slow)"),
+])
+def test_openai_failures_mark_the_clause_unavailable(response, reason):
+    a = gpt(response)[0].assess(MATCH)
+    assert a.status == "unavailable" and reason in a.summary
+
+
+def test_openai_tokens_and_cost():
+    c, _ = gpt(openai_reply(answer(), tokens=(10_000, 2_000)))
+    c.assess(MATCH)
+    assert (c.input_tokens, c.output_tokens) == (10_000, 2_000)
+    assert c.estimated_cost_usd == pytest.approx((10_000 * 8 + 2_000 * 40) / 1e6)
+
+
+def test_overview_call_goes_through_openai_too():
+    from contract_review.retrieval.report import Overview
+    ov = Overview(executive_summary="ok", teams=[], priorities=[])
+    c, client = gpt(openai_reply(ov))
+    assert c.ask("sys", "content", Overview) == (ov, None)
+    assert client.requests[0]["text_format"] is Overview
+
+
+# ---------- Setup ----------
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    for var in [*ENV_NAMES.values(), "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]:
+        os.environ.pop(var, None)
+    return tmp_path / ".env"
+
+
+def test_missing_api_key_is_explained(env):
+    with pytest.raises(CompareError, match="ANTHROPIC_API_KEY is not set"):
+        ClauseComparer(LLMConfig())
+    with pytest.raises(CompareError, match="OPENAI_API_KEY is not set"):
+        ClauseComparer(LLMConfig(model="gpt-6.2-astra"))
+
+
+def test_effort_from_env(env):
+    env.write_text("LLM_MODEL=gpt-6.2-astra\nLLM_REASONING_EFFORT=High\n")
+    c = LLMConfig.from_env(env)
+    assert (c.model, c.reasoning_effort) == ("gpt-6.2-astra", "high")
+    with pytest.raises(ValueError, match="reasoning_effort must be one of"):
+        LLMConfig(model="gpt-6.2-astra", reasoning_effort="extreme")
+
+
+def test_settings_from_env(env):
+    assert LLMConfig.from_env(env) == LLMConfig()
+    env.write_text("LLM_MODEL=claude-sonnet-5-5\nLLM_MAX_TOKENS=12000\nLLM_WORKERS=2\n")
+    assert LLMConfig.from_env(env) == LLMConfig("claude-sonnet-5-5", 12000, 2)
+
+
+@pytest.mark.parametrize(("line", "message"), [
+    ("LLM_MAX_TOKENS=lots", "LLM_MAX_TOKENS must be a whole number"),
+    ("LLM_MAX_TOKENS=100", "max_tokens must be 1000 or more"),
+    ("LLM_WORKERS=50", "workers must be 1-16"),
+])
+def test_bad_settings_refused(env, line, message):
+    env.write_text(line + "\n")
+    with pytest.raises(ValueError, match=message):
+        LLMConfig.from_env(env)
+
+
+# ---------- The real API (opt-in) ----------
+
+@pytest.mark.opt_in("RUN_LLM", reason="calls the API of LLM_MODEL (costs a little)")
+def test_real_model_finds_the_different_response_time(monkeypatch):
+    from pathlib import Path
+
+    from contract_review.retrieval.compare import PROVIDERS, provider_for
+    monkeypatch.setattr(os, "environ", dict(os.environ))   # values from .env stay in this test
+    config = LLMConfig.from_env(Path(__file__).resolve().parents[2] / ".env")
+    key = PROVIDERS[provider_for(config.model)][0]
+    if not (os.environ.get(key) or "").strip():
+        pytest.skip(f"RUN_LLM=1 but {key} is empty in .env")
+    a = ClauseComparer(config).assess(MATCH)
+    assert isinstance(a, Assessment), a
+    assert a.status == "deviates", a.summary
+    assert any("hour" in (d.draft_says + d.knowledge_base_says).lower() for d in a.differences)
