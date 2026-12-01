@@ -41,6 +41,7 @@ class ClassificationMethod(str, Enum):
     CLAUSE_NUMBER_RULE = "clause_number_rule"  # deterministic: clause number matched
     DOCUMENT_MAPPING = "document_mapping"    # deterministic: whole supporting doc mapped
     LLM_FALLBACK = "llm_fallback"            # AI: only when no rule matched
+    SEMANTIC_SIMILARITY = "semantic_similarity"  # draft clause: votes of similar KB passages
     DEFAULT_GENERAL = "default_general"      # nothing matched -> general
 
 
@@ -215,7 +216,7 @@ class TableData(BaseModel):
         return self
 
     def row_text(self, i: int) -> str:
-        """One row as a self-contained sentence: 'Severity: P1 Critical; Initial response: 1 hour'."""
+        """One row as a sentence: 'Severity: P1 Critical; Initial response: 1 hour'."""
         row = self.rows[i]
         if self.key_value:
             return f"{row[0]}: {row[1]}" if row[0] else row[1]
