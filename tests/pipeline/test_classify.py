@@ -204,6 +204,34 @@ def test_duplicate_passages_vote_once(setup):
     assert after.shares == pytest.approx(before.shares)
 
 
+def test_a_weak_part_does_not_outvote_a_strong_one():
+    """A short table row that finds little must not drag a clearly matching clause down."""
+    from contract_review.pipeline.classify import Scores, _average
+    strong = Scores({Section.LEGAL: 0.98, Section.SERVICE: 0.0, Section.MANUFACTURING: 0.0,
+                     Section.SUSTAINABILITY: 0.0}, 20, 0.02, 0.9)
+    weak = Scores({Section.LEGAL: 0.1, Section.SERVICE: 0.0, Section.MANUFACTURING: 0.0,
+                   Section.SUSTAINABILITY: 0.0}, 20, 0.9, 0.6)
+    clause = _average([strong, weak])
+    assert clause.best == (Section.LEGAL, pytest.approx(0.98, abs=0.01))
+    assert clause.unmatched == 0.02
+    assert sum(clause.shares.values()) + clause.unmatched == pytest.approx(1.0)
+
+
+def test_one_search_per_part_with_candidates(setup):
+    store, embedder, _ = setup
+    els = [ParsedElement(text=t, element_type=ElementType.TEXT, order=i, heading_path=["3 Risk"],
+                         clause_id="3") for i, t in enumerate(
+        ["liability cap indemnity damages and limitation", "consequential loss insurance "
+         "claims are excluded here"])]
+    d = ParsedDocument(doc_id="d", source_file="d.pdf", parser="unstructured",
+                       source=SourceInfo(doc_type=DocType.CONTRACT_DRAFT), elements=els)
+    embedded = embedder.embed_chunks(chunk(d, run_id="d"))
+    _, decisions, pools = SectionClassifier(store, CFG).classify(embedded,
+                                                                 with_candidates=True)
+    assert set(pools) == {e.chunk.metadata.chunk_id for e in embedded}
+    assert all(len(hits) > 0 for hits in pools.values())
+
+
 # ---------- Clauses ----------
 
 def test_clauses_follow_the_drafts_headings():
