@@ -220,6 +220,23 @@ def _how_to_read(bands: Bands) -> list[str]:
     ]
 
 
+def _agents(review) -> list[str]:
+    """Who did what: the master agent's steps and each section agent's share."""
+    runs, t = getattr(review, "agent_runs", None), getattr(review, "timings", None) or {}
+    if not runs:
+        return []
+    steps = ", ".join(f"{label} {t[key]:.1f} s" for key, label in (
+        ("parse", "parse"), ("chunk_and_embed", "chunk + embed"),
+        ("search_and_classify", "search + classify"))
+        if key in t)
+    out = ["AGENTS", "-" * WIDTH, f"  Master agent: {steps}" if steps else "  Master agent"]
+    for r in runs:
+        out.append(f"  {r.agent}: {r.clauses} clause part(s), {r.seconds:.2f} s")
+    if "section_agents" in t:
+        out.append(f"  The section agents ran in parallel: {t['section_agents']:.2f} s in all.")
+    return out + [""]
+
+
 def render_retrieval(review, *, bands: Bands | None = None, only: Section | None = None,
                      created: datetime | None = None, report_file: str | None = None,
                      general_below: float = 0.60) -> str:
@@ -236,6 +253,7 @@ def render_retrieval(review, *, bands: Bands | None = None, only: Section | None
     if report_file:
         out += _wrap(f"The final report, written from these results, is {report_file}.", "")
     out.append("")
+    out += _agents(review)
     out += _how_to_read(bands)
     if getattr(review, "sections", None):
         out += [""] + render_sections(review.sections, TEAM_NAMES, general_below, WIDTH)
@@ -362,10 +380,11 @@ def main(argv: list[str] | None = None) -> int:
 
     from dataclasses import replace
 
+    from contract_review.agents.master_agent import MasterAgent
     from contract_review.pipeline.chunk import ChunkConfig
     from contract_review.pipeline.classify import ClassifyConfig
     from contract_review.pipeline.embed import EmbedConfig, Embedder
-    from contract_review.pipeline.retrieve import RetrieveConfig, Retriever
+    from contract_review.pipeline.retrieve import RetrieveConfig
     from contract_review.pipeline.vector_store import VectorStore, VectorStoreConfig
 
     config = RetrieveConfig.from_env(args.env_file)
@@ -377,11 +396,14 @@ def main(argv: list[str] | None = None) -> int:
     classify_config = ClassifyConfig.from_env(args.env_file)
     only = Section(args.section) if args.section else None
 
-    comparer = None
+    comparer = overview_comparer = None
     if args.llm:                                       # fail early, before the slow parts
         from contract_review.retrieval.compare import ClauseComparer, CompareError, LLMConfig
         try:
-            comparer = ClauseComparer(LLMConfig.from_env(args.env_file))
+            llm = LLMConfig.from_env(args.env_file)
+            comparer = ClauseComparer(llm.for_comparison())     # LLM_COMPARE_MODEL
+            overview_comparer = comparer if comparer.config.model == llm.model \
+                else ClauseComparer(llm)                         # LLM_MODEL
         except CompareError as exc:
             print(f"Final report not possible: {exc}", file=sys.stderr)
             return 1
@@ -392,10 +414,10 @@ def main(argv: list[str] | None = None) -> int:
             print("The knowledge base is empty: run python -m contract_review.ingestion.ingest "
                   "first.", file=sys.stderr)
             return 1
-        retriever = Retriever(store, embedder, config=config,
-                              chunk_config=ChunkConfig.from_env(args.env_file),
-                              classify_config=classify_config)
-        review = retriever.review_draft(draft, contract_id=args.contract_id)
+        master = MasterAgent(store, embedder, config=config,
+                             chunk_config=ChunkConfig.from_env(args.env_file),
+                             classify_config=classify_config)
+        review = master.review_draft(draft, contract_id=args.contract_id)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -407,22 +429,17 @@ def main(argv: list[str] | None = None) -> int:
     assessments = None
     _utf8_stdout()
     if comparer is not None:
-        from contract_review.retrieval.report import group_clauses, render_report, write_overview
-        wanted = [m for s, ms in _teams(review, only) for m in ms]
-        print(f"Final report: comparing {len(wanted)} clause part(s) with "
-              f"{comparer.config.model} ...")
-        assessments = comparer.assess_all(wanted)
-        groups = group_clauses(_teams(review, only), assessments, _clause_name, TEAM_ORDER)
-        overview = write_overview(comparer, groups)
-        cost = comparer.estimated_cost_usd
-        usage = (f"{comparer.config.model}, {comparer.calls} call(s), "
-                 f"{comparer.input_tokens:,} input / {comparer.output_tokens:,} output tokens"
-                 + (f", about ${cost:.2f}" if cost is not None else ""))
-        report_text = render_report(review, groups, overview, model=comparer.config.model,
-                                    team_names=TEAM_NAMES, where=_where,
-                                    retrieval_file=paths["retrieval"].name, usage_note=usage,
-                                    general_below=classify_config.general_below)
-        paths["report"].write_text(report_text, encoding="utf-8")
+        from contract_review.agents.report_agent import ReportAgent
+        teams = _teams(review, only)
+        print(f"Final report: the report agent compares "
+              f"{sum(len(ms) for _, ms in teams)} clause part(s) with {comparer.config.model} ...")
+        agent = ReportAgent(comparer, team_names=TEAM_NAMES, team_order=TEAM_ORDER,
+                            clause_name=_clause_name, where=_where,
+                            general_below=classify_config.general_below,
+                            overview_comparer=overview_comparer)
+        result = agent.write(review, teams, retrieval_file=paths["retrieval"].name)
+        assessments, usage = result.assessments, result.usage
+        paths["report"].write_text(result.text, encoding="utf-8")
     if args.json:
         paths["json"].write_text(to_json(review, bands=bands, only=only,
                                          assessments=assessments), encoding="utf-8")
