@@ -32,6 +32,26 @@ PDF_AND_IMAGES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".he
 BINARY_FORMATS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".msg", ".odt",
                   ".epub", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".heic", ".webp"}
 
+# How each binary format starts (its "magic bytes"). Checked by reading the file itself, so the
+# result does not depend on libmagic, which is often missing on Windows.
+_ZIP, _OLE = (b"PK\x03\x04",), (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",)
+SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    ".pdf": (b"%PDF",), ".docx": _ZIP, ".xlsx": _ZIP, ".pptx": _ZIP, ".odt": _ZIP,
+    ".epub": _ZIP, ".doc": _OLE, ".xls": _OLE, ".ppt": _OLE, ".msg": _OLE,
+    ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",),
+    ".tif": (b"II*\x00", b"MM\x00*"), ".tiff": (b"II*\x00", b"MM\x00*"), ".bmp": (b"BM",),
+}
+
+
+def _starts_like(path: Path, suffix: str) -> bool:
+    with path.open("rb") as f:
+        head = f.read(16)
+    if suffix == ".webp":
+        return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    if suffix == ".heic":
+        return head[4:8] == b"ftyp"
+    return head.startswith(SIGNATURES[suffix])
+
 
 @dataclass(frozen=True)
 class PartitionConfig:
@@ -130,6 +150,10 @@ def _check_content_matches_extension(path: Path) -> None:
     suffix = path.suffix.lower()
     if suffix not in BINARY_FORMATS:
         return                                       # .md, .csv, .txt ... may read as text
+    if not _starts_like(path, suffix):
+        raise PartitionError(
+            f"{path.name}: the content is not a {suffix[1:].upper()} file (it does not start "
+            "like one) - the file is damaged, incomplete or misnamed")
     from unstructured.file_utils.filetype import detect_filetype
     from unstructured.file_utils.model import FileType
 

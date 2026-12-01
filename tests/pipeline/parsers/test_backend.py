@@ -1,7 +1,7 @@
 """parsers/backend.py: the settings we pass to unstructured, and what comes back.
 
 Office/web/e-mail formats and PDFs in 'fast' mode run without the layout model.
-The hi_res test on the sample contract is slow and needs the model: opt in with RUN_HIRES=1.
+The hi_res test on the sample contract is slow and needs the model: opt in with RUN_HIRES=1 in .env.
 """
 import os
 from pathlib import Path
@@ -128,8 +128,30 @@ def test_damaged_binary_file_is_refused_not_read_as_text(tmp_path):
     # unstructured would read this as plain text and return "not a word file" as content.
     bad = tmp_path / "broken.docx"
     bad.write_bytes(b"not a word file")
-    with pytest.raises(PartitionError, match="broken.docx: the content is TXT, not DOCX"):
+    with pytest.raises(PartitionError, match="broken.docx: the content is not a DOCX file"):
         partition_file(bad)
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    ("scan.pdf", b"<html>error page</html>"), ("sheet.xlsx", b"\x00\x01\x02"),
+    ("old.doc", b"%PDF-1.4"), ("photo.png", b"GIF89a"), ("pic.webp", b"RIFF1234WAVE"),
+])
+def test_wrong_start_is_refused_without_libmagic(tmp_path, name, content):
+    """Checked from the file's first bytes: the same result on Windows without libmagic."""
+    bad = tmp_path / name
+    bad.write_bytes(content)
+    suffix = name.rsplit(".", 1)[1].upper()
+    with pytest.raises(PartitionError, match=f"{name}: the content is not a {suffix} file"):
+        partition_file(bad)
+
+
+def test_right_start_passes_the_first_check(tmp_path):
+    from contract_review.pipeline.parsers.backend import _starts_like
+    ok = tmp_path / "a.docx"
+    ok.write_bytes(b"PK\x03\x04rest")
+    webp = tmp_path / "a.webp"
+    webp.write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+    assert _starts_like(ok, ".docx") and _starts_like(webp, ".webp")
 
 
 def test_text_formats_are_not_checked(tmp_path):
@@ -150,7 +172,7 @@ def test_error_hints(error, hint):
 
 # ---------- hi_res on the sample contract (slow, opt-in) ----------
 
-@pytest.mark.skipif(not os.environ.get("RUN_HIRES"), reason="slow: set RUN_HIRES=1 to run")
+@pytest.mark.opt_in("RUN_HIRES", reason="slow hi_res parsing")
 def test_hi_res_returns_contract_tables_as_grids(contract_draft_pdf):
     tables = by_category(partition_file(contract_draft_pdf), "Table")
     assert len(tables) >= 4
