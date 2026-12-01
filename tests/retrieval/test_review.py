@@ -12,6 +12,7 @@ import pytest
 np = pytest.importorskip("numpy")
 pytest.importorskip("qdrant_client")
 
+from contract_review.agents.master_agent import MasterAgent as Retriever  # noqa: E402
 from contract_review.common.models import (  # noqa: E402
     DocType,
     ElementType,
@@ -23,7 +24,6 @@ from contract_review.common.models import (  # noqa: E402
 )
 from contract_review.pipeline.chunk import chunk  # noqa: E402
 from contract_review.pipeline.embed import EmbedConfig, Embedder  # noqa: E402
-from contract_review.pipeline.retrieve import Retriever  # noqa: E402
 from contract_review.pipeline.vector_store import VectorStore, VectorStoreConfig  # noqa: E402
 from contract_review.retrieval.review import (  # noqa: E402
     Bands,
@@ -381,6 +381,7 @@ def _fake_comparer(monkeypatch, overview_ok=True):
 
         def assess_all(self, matches):
             calls["clauses"] += len(matches)
+            calls.setdefault("clause_model", self.config.model)
             out = {}
             for m in matches:
                 status = "not_covered" if not m.hits or "PVC" in m.draft.text else "consistent"
@@ -391,6 +392,7 @@ def _fake_comparer(monkeypatch, overview_ok=True):
 
         def ask(self, system, content, output_format):
             calls["overview"] += 1
+            calls.setdefault("overview_model", self.config.model)
             self.calls += 1
             if not overview_ok:
                 return None, "Claude declined to answer"
@@ -409,7 +411,7 @@ def _fake_comparer(monkeypatch, overview_ok=True):
 def test_llm_writes_both_files_with_matching_names(cli, tmp_path, monkeypatch, capsys):
     calls = _fake_comparer(monkeypatch)
     code, out_dir = run_cli(cli, tmp_path, "--llm")
-    assert code == 0 and calls == {"clauses": 4, "overview": 1}
+    assert code == 0 and (calls["clauses"], calls["overview"]) == (4, 1)
     (retrieval,) = out_dir.glob("contract_draft_retrieval_*.txt")
     (report,) = out_dir.glob("contract_draft_report_*.txt")
     assert retrieval.name.split("_retrieval_")[1] == report.name.split("_report_")[1]
@@ -421,6 +423,30 @@ def test_llm_writes_both_files_with_matching_names(cli, tmp_path, monkeypatch, c
     assert "Mostly consistent; packaging is not covered." in report_text
     screen = capsys.readouterr().out
     assert f"Final report:      {report.resolve()}" in screen and "about $0.04" in screen
+
+
+def test_cheaper_model_compares_and_the_main_model_summarises(cli, tmp_path, monkeypatch,
+                                                              capsys):
+    import os
+    calls = _fake_comparer(monkeypatch)
+    _, settings, _ = cli
+    settings.write_text(settings.read_text() + "LLM_MODEL=gpt-6.2-astra\n"
+                        "LLM_COMPARE_MODEL=gpt-6.2-sol\n")
+    try:
+        code, out_dir = run_cli(cli, tmp_path, "--llm")
+    finally:
+        for var in ("LLM_MODEL", "LLM_COMPARE_MODEL"):
+            os.environ.pop(var, None)
+    assert code == 0
+    assert (calls["clause_model"], calls["overview_model"]) == ("gpt-6.2-sol", "gpt-6.2-astra")
+    (report,) = out_dir.glob("*_report_*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert "Written by: gpt-6.2-astra (summary) and gpt-6.2-sol (clause comparisons)," in text
+    assert "sent to the OpenAI API to write it." in " ".join(text.split())
+    screen = capsys.readouterr().out
+    assert "with gpt-6.2-sol ..." in screen
+    assert "gpt-6.2-sol, 4 call(s)" in screen and "gpt-6.2-astra, 1 call(s)" in screen
+    assert "about $0.08 in all" in screen
 
 
 def test_llm_report_lists_what_is_not_found(cli, tmp_path, monkeypatch):
