@@ -1,10 +1,14 @@
 """compare.py - AI comparison of each draft clause with its knowledge-base passages.
 
-    retrieve.py finds the passages (with scores)  ->  compare.py asks Claude what they say
-    about the clause  ->  every answer is CHECKED by code  ->  review.py puts it in the report
+    retrieve.py finds the passages (with scores)  ->  compare.py asks the AI model what they
+    say about the clause  ->  every answer is CHECKED by code  ->  review.py puts it in the report
+
+The model is LLM_MODEL in .env. Its name decides the provider: "gpt-..." uses the OpenAI API
+(OPENAI_API_KEY), "claude-..." the Anthropic API (ANTHROPIC_API_KEY). Both return the same
+structured answer, so everything after the call is identical.
 
 Why an LLM here: similarity search finds passages about the same subject, but cannot see
-that "within one hour" and "within two hours" differ. Claude reads the clause next to its
+that "within one hour" and "within two hours" differ. The model reads the clause next to its
 passages and says whether they are consistent, where they deviate, or that the subject is
 not covered - with exact quotes.
 
@@ -16,9 +20,11 @@ Why code checks the answer: an LLM can misquote or claim something the passages 
   - refusals, cut-off answers and API errors -> "not available" for that clause only
 Clauses without any passage are "not covered" without calling the API.
 
-Privacy: with this step on, the draft's clauses and their passages are sent to the Claude API.
+Privacy: with this step on, the draft's clauses and their passages are sent to the provider's
+API. OpenAI calls are made with store=False (the response is not kept for later retrieval).
 
-Settings (.env): ANTHROPIC_API_KEY, LLM_MODEL, LLM_MAX_TOKENS, LLM_WORKERS.
+Settings (.env): LLM_MODEL, OPENAI_API_KEY or ANTHROPIC_API_KEY, LLM_MAX_TOKENS, LLM_WORKERS,
+LLM_REASONING_EFFORT (OpenAI only: none, low, medium, high, xhigh; empty = model default).
 """
 from __future__ import annotations
 
@@ -33,12 +39,37 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-__all__ = ["Assessment", "ClauseComparer", "CompareError", "LLMConfig", "STATUS_TEXT"]
+__all__ = ["Assessment", "ClauseComparer", "CompareError", "LLMConfig", "STATUS_TEXT",
+           "api_name", "provider_for"]
 
-ENV_NAMES = {"model": "LLM_MODEL", "max_tokens": "LLM_MAX_TOKENS", "workers": "LLM_WORKERS"}
-# USD per million tokens (input, output), to estimate the cost of a review.
-# Check https://platform.claude.com/docs/en/models/opus-5-5/overview before relying on it.
-PRICES = {"claude-opus-5-5": (4.0, 20.0)}
+ENV_NAMES = {"model": "LLM_MODEL", "max_tokens": "LLM_MAX_TOKENS", "workers": "LLM_WORKERS",
+             "reasoning_effort": "LLM_REASONING_EFFORT"}
+# USD per million tokens (input, output), to estimate the cost of a review. List prices at
+# the time of writing - check the provider's pricing page before relying on them.
+PRICES = {"claude-opus-5-5": (4.0, 20.0), "gpt-6.2-astra": (8.0, 40.0),
+          "gpt-6.2-sol": (2.0, 10.0)}
+PROVIDERS = {"openai": ("OPENAI_API_KEY", "openai", "gpt"),
+             "anthropic": ("ANTHROPIC_API_KEY", "anthropic", "claude")}
+EFFORTS = ("none", "low", "medium", "high", "xhigh")
+
+
+def provider_for(model: str) -> str:
+    """'gpt-...' -> openai, 'claude-...' -> anthropic."""
+    name = model.strip().lower()
+    if name.startswith("gpt"):
+        return "openai"
+    if name.startswith("claude"):
+        return "anthropic"
+    raise ValueError(f"LLM_MODEL {model!r}: use an OpenAI 'gpt-...' or an Anthropic "
+                     "'claude-...' model")
+
+
+def api_name(model: str) -> str:
+    """For the report: which company's API received the text."""
+    try:
+        return {"openai": "OpenAI", "anthropic": "Anthropic (Claude)"}[provider_for(model)]
+    except ValueError:
+        return "AI provider's"
 
 STATUS_TEXT = {
     "consistent": "CONSISTENT with the knowledge base",
@@ -54,10 +85,15 @@ STATUS_TEXT = {
 @dataclass(frozen=True)
 class LLMConfig:
     model: str = "claude-opus-5-5"
-    max_tokens: int = 8000          # includes Claude's thinking, which Opus 5.5 always uses
+    max_tokens: int = 8000          # includes the model's reasoning tokens
     workers: int = 4                # clauses compared at the same time
+    reasoning_effort: str | None = None   # OpenAI only; None = the model's default
 
     def __post_init__(self) -> None:
+        provider_for(self.model)                      # refuses unknown model families
+        if self.reasoning_effort is not None and self.reasoning_effort not in EFFORTS:
+            raise ValueError(f"reasoning_effort must be one of {', '.join(EFFORTS)}, got "
+                             f"{self.reasoning_effort!r}")
         if self.max_tokens < 1000:
             raise ValueError(f"max_tokens must be 1000 or more, got {self.max_tokens}")
         if not 1 <= self.workers <= 16:
@@ -72,8 +108,8 @@ class LLMConfig:
             raw = (os.environ.get(var) or "").strip()
             if not raw:
                 continue
-            if name == "model":
-                values[name] = raw
+            if name in ("model", "reasoning_effort"):
+                values[name] = raw.lower() if name == "reasoning_effort" else raw
             elif raw.isdigit():
                 values[name] = int(raw)
             else:
@@ -85,7 +121,7 @@ class CompareError(RuntimeError):
     """The comparison step cannot start (no API key, SDK missing)."""
 
 
-# ---------- What Claude must return (sent as a JSON schema) ----------
+# ---------- What the model must return (sent as a JSON schema) ----------
 
 class Difference(BaseModel):
     topic: str = Field(description="What differs, in a few words, e.g. 'P1 response time'")
@@ -100,6 +136,7 @@ class Quote(BaseModel):
 
 
 class ClaudeAnswer(BaseModel):
+    """The structured answer for one clause (the name is historical: any provider)."""
     status: Literal["consistent", "deviates", "not_covered"]
     summary: str = Field(description="One or two plain sentences for a reader who is not a "
                                      "lawyer or engineer")
@@ -213,14 +250,15 @@ def check(answer: ClaudeAnswer, match, model: str) -> Assessment:
 # ---------- Calling Claude ----------
 
 class ClauseComparer:
-    """Compares draft clauses with their passages through the Claude API.
+    """Compares draft clauses with their passages through the OpenAI or the Anthropic API.
 
-    client: pass a ready client (tests); normally one is created from ANTHROPIC_API_KEY.
+    client: pass a ready client (tests); normally one is created from the provider's API key.
     """
 
     def __init__(self, config: LLMConfig | None = None, *, client=None) -> None:
         self.config = config or LLMConfig()
-        self._client = client or self._connect()
+        self.provider = provider_for(self.config.model)
+        self._client = client or self._connect(self.provider)
         self._cache: dict[tuple, Assessment] = {}
         self._lock = threading.Lock()
         self.calls = 0
@@ -228,16 +266,17 @@ class ClauseComparer:
         self.output_tokens = 0
 
     @staticmethod
-    def _connect():
-        if not (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
-            raise CompareError("ANTHROPIC_API_KEY is not set: add it to .env (never commit "
-                               ".env) to use the AI comparison")
+    def _connect(provider: str):
+        key, package, extra = PROVIDERS[provider]
+        if not (os.environ.get(key) or "").strip():
+            raise CompareError(f"{key} is not set: add it to .env (never commit .env) to "
+                               "write the final report")
         try:
-            import anthropic
+            module = __import__(package)
         except ImportError as exc:
-            raise CompareError("the anthropic package is not installed: "
-                               "pip install -e \".[claude]\"") from exc
-        return anthropic.Anthropic()
+            raise CompareError(f"the {package} package is not installed: "
+                               f"pip install -e \".[{extra}]\"") from exc
+        return module.OpenAI() if provider == "openai" else module.Anthropic()
 
     # --- public
     def assess(self, match) -> Assessment:
@@ -268,8 +307,10 @@ class ClauseComparer:
         return (self.input_tokens * price[0] + self.output_tokens * price[1]) / 1_000_000
 
     def ask(self, system: str, content: str, output_format):
-        """One structured call to Claude: (parsed answer, None) or (None, why it failed).
+        """One structured call to the model: (parsed answer, None) or (None, why it failed).
         Shared by the clause comparison and the final report (report.py)."""
+        if self.provider == "openai":
+            return self._ask_openai(system, content, output_format)
         try:
             response = self._client.messages.parse(
                 model=self.config.model, max_tokens=self.config.max_tokens, system=system,
@@ -279,10 +320,36 @@ class ClauseComparer:
         self._count(response)
         stop = getattr(response, "stop_reason", None)
         if stop == "refusal":
-            return None, "Claude declined to answer"
+            return None, "the model declined to answer"
         if stop == "max_tokens":
             return None, "the answer was cut off: raise LLM_MAX_TOKENS"
         parsed = getattr(response, "parsed_output", None)
+        if parsed is None:
+            return None, "the answer did not have the expected structure"
+        return parsed, None
+
+    def _ask_openai(self, system: str, content: str, output_format):
+        kwargs = {"model": self.config.model, "instructions": system,
+                  "input": [{"role": "user", "content": content}],
+                  "text_format": output_format, "max_output_tokens": self.config.max_tokens,
+                  "store": False}                       # confidential: do not keep the response
+        if self.config.reasoning_effort:
+            kwargs["reasoning"] = {"effort": self.config.reasoning_effort}
+        try:
+            response = self._client.responses.parse(**kwargs)
+        except Exception as exc:                        # network, rate limit, bad key ...
+            return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})"
+        self._count(response)
+        if getattr(response, "status", None) == "incomplete":
+            reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+            if reason == "max_output_tokens":
+                return None, "the answer was cut off: raise LLM_MAX_TOKENS"
+            return None, f"the answer was incomplete ({reason or 'no reason given'})"
+        for item in getattr(response, "output", None) or []:
+            for part in getattr(item, "content", None) or []:
+                if getattr(part, "type", None) == "refusal":
+                    return None, "the model declined to answer"
+        parsed = getattr(response, "output_parsed", None)
         if parsed is None:
             return None, "the answer did not have the expected structure"
         return parsed, None

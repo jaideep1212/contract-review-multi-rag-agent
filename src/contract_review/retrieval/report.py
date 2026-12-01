@@ -1,21 +1,21 @@
-"""report.py - the final review report, written by Claude from the retrieval results.
+"""report.py - the final review report, written by the AI model from the retrieval results.
 
     retrieval results (review.py, *_retrieval_*.txt)
           │  for every draft clause: the passages found, with scores
           ▼
-    compare.py   Claude compares each clause with its passages; code verifies the quotes
+    compare.py   the model compares each clause with its passages; code verifies the quotes
           ▼
-    report.py    Claude writes the overview (executive summary, team summaries, priorities)
+    report.py    the model writes the overview (executive summary, team summaries, priorities)
                  from the VERIFIED clause results only; code checks it and lays out the file
           ▼
     final report (*_report_*.txt)
 
-What Claude writes: the executive summary, one summary per team, the "review first" list with
+What the model writes: the executive summary, one summary per team, the "review first" list with
 reasons, and (through compare.py) the assessment of every clause. What code adds: the layout,
 the counts, the sources of every quote (file, page), and the checks:
   - the overview is built from the verified clause results, never from raw passages, so it
     cannot bring in facts the clause checks did not confirm
-  - every clause on the priority list must exist (Claude refers to them by id: C1, C2, ...)
+  - every clause on the priority list must exist (the model refers to them by id: C1, C2, ...)
   - if the overview call fails, the report still has every clause; it says what is missing
 
 Paragraphs of one clause are shown together under that clause (not repeated per paragraph).
@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field, field_validator
 from contract_review.common.models import Section
 from contract_review.pipeline.classify import render_sections
 
-from .compare import STATUS_TEXT, Assessment
+from .compare import STATUS_TEXT, Assessment, api_name
 
 __all__ = ["ClauseGroup", "Overview", "group_clauses", "render_report", "write_overview"]
 
@@ -56,7 +56,7 @@ TEAM_KEYS = ("legal", "manufacturing", "service", "sustainability", "general")
 @dataclass
 class ClauseGroup:
     """One clause of the draft: all its checked paragraphs / table rows, in draft order."""
-    id: str                                   # C1, C2, ... - how Claude refers to it
+    id: str                                   # C1, C2, ... - how the model refers to it
     team: Section
     name: str                                 # "Clause 4.2 - Service Levels"
     parts: list = field(default_factory=list)  # [(ClauseMatches, Assessment)]
@@ -86,7 +86,7 @@ def group_clauses(teams, assessments: dict, clause_name, team_order) -> list[Cla
     return groups
 
 
-# ---------- What Claude writes for the overview (sent as a JSON schema) ----------
+# ---------- What the model writes for the overview (sent as a JSON schema) ----------
 
 class TeamSummary(BaseModel):
     team: Literal["legal", "manufacturing", "service", "sustainability", "general"]
@@ -146,7 +146,7 @@ class OverviewResult:
 
 
 def write_overview(comparer, groups: list[ClauseGroup]) -> OverviewResult:
-    """One Claude call; the answer is checked before it is used."""
+    """One model call; the answer is checked before it is used."""
     if not groups:
         return OverviewResult(None, "there were no clause results to summarise")
     parsed, problem = comparer.ask(OVERVIEW_SYSTEM, _overview_prompt(groups), Overview)
@@ -206,7 +206,7 @@ def render_report(review, groups: list[ClauseGroup], result: OverviewResult, *, 
                  "checked against the source documents where possible (quotes are verified "
                  "word for word), but it can still be wrong. A reviewer must confirm every "
                  "point before it is used. The draft's clauses and the matching passages were "
-                 "sent to the Claude API to write it.")
+                 f"sent to the {api_name(model)} API to write it.")
     out += ["", "WHAT THE RESULTS MEAN", "-" * WIDTH]
     for key in ("consistent", "deviates", "not_covered", "needs_manual_review"):
         meaning = {

@@ -9,3 +9,5 @@ venv/
 tests/data/
 .cache/
 .vscode/
+.qdrant/
+reports/

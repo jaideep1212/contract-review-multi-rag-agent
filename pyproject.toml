@@ -23,6 +23,7 @@ qdrant    = ["qdrant-client>=1.15"]                  # vector_store: Qdrant loca
 all       = ["contract-review[ingestion,hf,qdrant]"]
 claude    = ["anthropic>=2"]                         # optional: review --llm (Claude API)
 langchain = ["langchain-core"]                       # optional: Chunk.to_langchain_document()
+gpt       = ["openai>=2"]                            # optional: review --llm (OpenAI API)
 
 # Later / alternatives - not used by the current code.
 retrieval = ["fastapi", "uvicorn"]

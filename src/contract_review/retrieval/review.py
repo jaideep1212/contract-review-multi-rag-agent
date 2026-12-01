@@ -4,7 +4,7 @@
         -> reports\\new_contract_retrieval_<date-time>.txt   what the search found per clause
     python -m contract_review.retrieval.review drafts\\new_contract.pdf --llm
         -> the same file, plus
-           reports\\new_contract_report_<date-time>.txt      the final report, written by Claude
+           reports\\new_contract_report_<date-time>.txt      the final report (AI model)
     options: --out-dir reports  --json  --print  --section service  --top-k 3  --min-score 0.5
 
 Two files, on purpose:
@@ -12,8 +12,8 @@ Two files, on purpose:
                       passages in the knowledge base, with the similarity in words
                       (very close / close / partial / no real match) and a verdict. This is
                       the evidence; anyone can check it.
-  final report        only with --llm: Claude compares every clause with its passages
-                      (compare.py, quotes verified by code) and writes the summaries
+  final report        only with --llm: the AI model (LLM_MODEL) compares each clause with its
+                      passages (compare.py, quotes verified by code) and writes the summaries
                       (report.py). It refers to the retrieval file as its evidence.
 
 The limits between the similarity words are settings (REVIEW_*_SCORE in .env).
@@ -340,8 +340,9 @@ def main(argv: list[str] | None = None) -> int:
                                                  "knowledge base.")
     parser.add_argument("draft", help="the draft file (PDF, Word, ...)")
     parser.add_argument("--llm", action="store_true",
-                        help="also write the final report with Claude (sends the clauses and "
-                             "their passages to the Claude API; needs ANTHROPIC_API_KEY)")
+                        help="also write the final report with the AI model in LLM_MODEL "
+                             "(sends the clauses and their passages to that provider's API; "
+                             "needs OPENAI_API_KEY or ANTHROPIC_API_KEY)")
     parser.add_argument("--out-dir", default=str(REPORTS_DIR),
                         help="folder for the output files (default: reports)")
     parser.add_argument("--json", action="store_true", help="also write everything as JSON")
