@@ -27,7 +27,7 @@ from contract_review.common.models import Chunk, ChunkMetadata, DocType, Section
 
 from .embed import EmbeddedChunk
 
-__all__ = ["SearchHit", "StoreError", "VectorStore", "VectorStoreConfig"]
+__all__ = ["SearchHit", "StoreError", "VectorStore", "VectorStoreConfig", "read_chunks"]
 
 ENV_NAMES = {"path": "VECTOR_STORE_PATH", "collection": "VECTOR_COLLECTION",
              "url": "VECTOR_STORE_URL"}
@@ -129,11 +129,13 @@ class VectorStore:
                sections: Iterable[Section] | None = None,
                doc_types: Iterable[DocType] | None = None,
                exclude_contract_id: str | None = None,
+               exclude_doc_id: str | None = None,
                min_score: float | None = None) -> list[SearchHit]:
         """The k most similar chunks, best first, filtered inside the database.
 
         sections / doc_types: keep only these (None = all).
         exclude_contract_id: leave out one contract, e.g. the draft's own earlier versions.
+        exclude_doc_id: leave out one document (measuring the section classifier fairly).
         """
         if len(vector) != self.dimension:
             raise StoreError(f"query vector has size {len(vector)}, collection uses "
@@ -149,6 +151,9 @@ class VectorStore:
         if exclude_contract_id is not None:
             must_not.append(models.FieldCondition(
                 key="contract_id", match=models.MatchValue(value=exclude_contract_id)))
+        if exclude_doc_id is not None:
+            must_not.append(models.FieldCondition(
+                key="doc_id", match=models.MatchValue(value=exclude_doc_id)))
         query_filter = models.Filter(must=must, must_not=must_not) if must or must_not else None
         result = self._client.query_points(self.config.collection, query=vector, limit=k,
                                            query_filter=query_filter, with_payload=True,
@@ -215,6 +220,39 @@ class VectorStore:
         payload["text"] = e.chunk.text
         payload[MODEL_FIELD] = self.model_name
         return payload
+
+
+def read_chunks(config: VectorStoreConfig, *, section: Section | None = None,
+                batch: int = 512, with_vectors: bool = False):
+    """Every stored chunk (optionally one section), without vectors and without the model.
+
+    Read-only: a missing store or collection is an error, never created. Sorted by file and
+    position, so the chunks read in document order. with_vectors=True gives (chunk, vector)
+    pairs instead of chunks.
+    """
+    if not config.url and not Path(config.path).exists():
+        raise StoreError(f"no vector store at {config.path}: run the ingestion first")
+    client = VectorStore._connect(config)
+    try:
+        if not client.collection_exists(config.collection):
+            raise StoreError(f"collection '{config.collection}' does not exist in "
+                             f"{config.url or config.path}: run the ingestion first")
+        flt = _match(section=section.value) if section else None
+        chunks, offset = [], None
+        while True:
+            points, offset = client.scroll(config.collection, scroll_filter=flt, limit=batch,
+                                           offset=offset, with_payload=True,
+                                           with_vectors=with_vectors)
+            chunks += [(_chunk_from_payload(p.payload), list(p.vector)) if with_vectors
+                       else _chunk_from_payload(p.payload) for p in points]
+            if offset is None:
+                break
+    finally:
+        client.close()
+    def order(item):
+        c = item[0] if with_vectors else item
+        return c.metadata.source_file, c.metadata.chunk_index
+    return sorted(chunks, key=order)
 
 
 def _point_id(chunk_id: str) -> str:

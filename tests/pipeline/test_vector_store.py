@@ -22,6 +22,7 @@ from contract_review.pipeline.vector_store import (  # noqa: E402
     StoreError,
     VectorStore,
     VectorStoreConfig,
+    read_chunks,
 )
 
 MODEL = "BAAI/bge-small-en-v1.5"
@@ -264,3 +265,38 @@ def test_chunk_embed_store_search(config):
                                             run_id="r"))
         (hit,) = store.search(draft[0].vector, k=1, sections=[Section.SERVICE])
         assert hit.chunk.text == kb_text and hit.score == pytest.approx(1.0, abs=1e-5)
+
+
+# ---------- Reading back what was stored ----------
+
+def test_read_chunks_in_document_order_and_by_section(config):
+    with VectorStore(config, model_name=MODEL, dimension=4) as s:
+        s.replace_documents([
+            embedded("b second", unit(1, 0, 0, 0), doc_id="b", index=1),
+            embedded("b first", unit(0, 1, 0, 0), doc_id="b", index=0),
+            embedded("a general", unit(0, 0, 1, 0), doc_id="a", section=Section.GENERAL),
+        ])
+    assert [c.text for c in read_chunks(config)] == ["a general", "b first", "b second"]
+    general = read_chunks(config, section=Section.GENERAL)
+    assert [c.text for c in general] == ["a general"]
+    assert general[0].metadata.heading_path == SERVICE_PATH
+
+
+def test_read_chunks_many_pages(config):
+    with VectorStore(config, model_name=MODEL, dimension=4) as s:
+        s.replace_documents([embedded(f"t{i}", unit(1, i, 0, 0), index=i) for i in range(30)])
+    assert len(read_chunks(config, batch=7)) == 30
+
+
+def test_read_chunks_never_creates_a_store(tmp_path):
+    missing = VectorStoreConfig(path=tmp_path / "nothing", collection="kb")
+    with pytest.raises(StoreError, match="run the ingestion first"):
+        read_chunks(missing)
+    assert not (tmp_path / "nothing").exists()
+
+
+def test_read_chunks_missing_collection(config, store):
+    store.close()
+    other = VectorStoreConfig(path=config.path, collection="other")
+    with pytest.raises(StoreError, match="collection 'other' does not exist"):
+        read_chunks(other)
