@@ -18,6 +18,7 @@ Rules enforced here:
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -79,6 +80,7 @@ class VectorStore:
         self.model_name = model_name
         self.dimension = dimension
         self._client = client or self._connect(config)
+        self._lock = threading.Lock()      # several agents share one local database
         try:
             self._ensure_collection()
         except Exception:
@@ -155,11 +157,30 @@ class VectorStore:
             must_not.append(models.FieldCondition(
                 key="doc_id", match=models.MatchValue(value=exclude_doc_id)))
         query_filter = models.Filter(must=must, must_not=must_not) if must or must_not else None
-        result = self._client.query_points(self.config.collection, query=vector, limit=k,
-                                           query_filter=query_filter, with_payload=True,
-                                           score_threshold=min_score)
+        with self._lock:
+            result = self._client.query_points(self.config.collection, query=vector, limit=k,
+                                               query_filter=query_filter, with_payload=True,
+                                               score_threshold=min_score)
         return [SearchHit(_chunk_from_payload(p.payload), float(p.score))
                 for p in result.points]
+
+    def chunks(self, section: Section | None = None) -> list[Chunk]:
+        """Every stored chunk (optionally one section), document order - no vectors."""
+        flt = _match(section=section.value) if section else None
+        with self._lock:
+            items = _scroll(self._client, self.config.collection, flt, with_vectors=False)
+        return _ordered(items, with_vectors=False)
+
+    def vectors(self, chunk_ids: Iterable[str]) -> dict[str, list[float]]:
+        """Stored vectors of these chunks, by chunk id."""
+        ids = list(dict.fromkeys(chunk_ids))
+        if not ids:
+            return {}
+        with self._lock:
+            points = self._client.retrieve(self.config.collection,
+                                           ids=[_point_id(c) for c in ids],
+                                           with_payload=["chunk_id"], with_vectors=True)
+        return {p.payload["chunk_id"]: list(p.vector) for p in points}
 
     def count(self, doc_id: str | None = None) -> int:
         flt = _match(doc_id=doc_id) if doc_id else None
@@ -238,21 +259,29 @@ def read_chunks(config: VectorStoreConfig, *, section: Section | None = None,
             raise StoreError(f"collection '{config.collection}' does not exist in "
                              f"{config.url or config.path}: run the ingestion first")
         flt = _match(section=section.value) if section else None
-        chunks, offset = [], None
-        while True:
-            points, offset = client.scroll(config.collection, scroll_filter=flt, limit=batch,
-                                           offset=offset, with_payload=True,
-                                           with_vectors=with_vectors)
-            chunks += [(_chunk_from_payload(p.payload), list(p.vector)) if with_vectors
-                       else _chunk_from_payload(p.payload) for p in points]
-            if offset is None:
-                break
+        items = _scroll(client, config.collection, flt, with_vectors=with_vectors, batch=batch)
     finally:
         client.close()
+    return _ordered(items, with_vectors=with_vectors)
+
+
+def _scroll(client, collection: str, flt, *, with_vectors: bool, batch: int = 512) -> list:
+    out, offset = [], None
+    while True:
+        points, offset = client.scroll(collection, scroll_filter=flt, limit=batch,
+                                       offset=offset, with_payload=True,
+                                       with_vectors=with_vectors)
+        out += [(_chunk_from_payload(p.payload), list(p.vector)) if with_vectors
+                else _chunk_from_payload(p.payload) for p in points]
+        if offset is None:
+            return out
+
+
+def _ordered(items: list, *, with_vectors: bool) -> list:
     def order(item):
         c = item[0] if with_vectors else item
         return c.metadata.source_file, c.metadata.chunk_index
-    return sorted(chunks, key=order)
+    return sorted(items, key=order)
 
 
 def _point_id(chunk_id: str) -> str:
