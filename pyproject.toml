@@ -21,6 +21,7 @@ ingestion = ["unstructured[all-docs]>=0.27,<0.28"]   # parse: every format, hi_r
 hf        = ["sentence-transformers>=5"]             # embed: bge-small, run locally
 qdrant    = ["qdrant-client>=1.15"]                  # vector_store: Qdrant local mode
 all       = ["contract-review[ingestion,hf,qdrant]"]
+claude    = ["anthropic>=2"]                         # optional: review --llm (Claude API)
 langchain = ["langchain-core"]                       # optional: Chunk.to_langchain_document()
 
 # Later / alternatives - not used by the current code.
