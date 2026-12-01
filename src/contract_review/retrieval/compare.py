@@ -23,7 +23,8 @@ Clauses without any passage are "not covered" without calling the API.
 Privacy: with this step on, the draft's clauses and their passages are sent to the provider's
 API. OpenAI calls are made with store=False (the response is not kept for later retrieval).
 
-Settings (.env): LLM_MODEL, OPENAI_API_KEY or ANTHROPIC_API_KEY, LLM_MAX_TOKENS, LLM_WORKERS,
+Settings (.env): LLM_MODEL (the overview), LLM_COMPARE_MODEL (the clause comparisons - empty =
+LLM_MODEL), OPENAI_API_KEY or ANTHROPIC_API_KEY, LLM_MAX_TOKENS, LLM_WORKERS,
 LLM_REASONING_EFFORT (OpenAI only: none, low, medium, high, xhigh; empty = model default).
 """
 from __future__ import annotations
@@ -43,7 +44,7 @@ __all__ = ["Assessment", "ClauseComparer", "CompareError", "LLMConfig", "STATUS_
            "api_name", "provider_for"]
 
 ENV_NAMES = {"model": "LLM_MODEL", "max_tokens": "LLM_MAX_TOKENS", "workers": "LLM_WORKERS",
-             "reasoning_effort": "LLM_REASONING_EFFORT"}
+             "reasoning_effort": "LLM_REASONING_EFFORT", "compare_model": "LLM_COMPARE_MODEL"}
 # USD per million tokens (input, output), to estimate the cost of a review. List prices at
 # the time of writing - check the provider's pricing page before relying on them.
 PRICES = {"claude-opus-5-5": (4.0, 20.0), "gpt-6.2-astra": (8.0, 40.0),
@@ -88,9 +89,12 @@ class LLMConfig:
     max_tokens: int = 8000          # includes the model's reasoning tokens
     workers: int = 4                # clauses compared at the same time
     reasoning_effort: str | None = None   # OpenAI only; None = the model's default
+    compare_model: str | None = None     # clause comparisons; None = the same as model
 
     def __post_init__(self) -> None:
         provider_for(self.model)                      # refuses unknown model families
+        if self.compare_model is not None:
+            provider_for(self.compare_model)
         if self.reasoning_effort is not None and self.reasoning_effort not in EFFORTS:
             raise ValueError(f"reasoning_effort must be one of {', '.join(EFFORTS)}, got "
                              f"{self.reasoning_effort!r}")
@@ -98,6 +102,13 @@ class LLMConfig:
             raise ValueError(f"max_tokens must be 1000 or more, got {self.max_tokens}")
         if not 1 <= self.workers <= 16:
             raise ValueError(f"workers must be 1-16, got {self.workers}")
+
+    def for_comparison(self) -> LLMConfig:
+        """The settings for the clause comparisons: compare_model if set, else model."""
+        from dataclasses import replace
+        if self.compare_model in (None, self.model):
+            return self
+        return replace(self, model=self.compare_model, compare_model=None)
 
     @classmethod
     def from_env(cls, env_file: str | Path = ".env") -> LLMConfig:
@@ -108,7 +119,7 @@ class LLMConfig:
             raw = (os.environ.get(var) or "").strip()
             if not raw:
                 continue
-            if name in ("model", "reasoning_effort"):
+            if name in ("model", "reasoning_effort", "compare_model"):
                 values[name] = raw.lower() if name == "reasoning_effort" else raw
             elif raw.isdigit():
                 values[name] = int(raw)
