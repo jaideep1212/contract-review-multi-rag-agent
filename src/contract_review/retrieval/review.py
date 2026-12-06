@@ -345,10 +345,12 @@ def to_json(review, *, bands: Bands | None = None, only: Section | None = None,
 # ---------- Command line ----------
 
 def output_paths(draft: Path, out_dir: Path, now: datetime | None = None) -> dict[str, Path]:
-    """Matching names with one time stamp: _retrieval_<t>.txt, _report_<t>.txt, _review_<t>.json"""
+    """Matching names with one time stamp: _retrieval_<t>.txt, _report_<t>.txt,
+    _report_<t>.xlsx, _review_<t>.json"""
     stamp = f"{(now or datetime.now()):%Y%m%d-%H%M%S}"
     return {"retrieval": out_dir / f"{draft.stem}_retrieval_{stamp}.txt",
             "report": out_dir / f"{draft.stem}_report_{stamp}.txt",
+            "excel": out_dir / f"{draft.stem}_report_{stamp}.xlsx",
             "json": out_dir / f"{draft.stem}_review_{stamp}.json"}
 
 
@@ -426,20 +428,21 @@ def main(argv: list[str] | None = None) -> int:
                                       general_below=classify_config.general_below)
     paths["retrieval"].write_text(retrieval_text, encoding="utf-8")
 
-    assessments = None
+    assessments = advice = None
     _utf8_stdout()
+    from contract_review.agents.report_agent import ReportAgent
+    agent = ReportAgent(comparer, team_names=TEAM_NAMES, team_order=TEAM_ORDER,
+                        clause_name=_clause_name, where=_where,
+                        general_below=classify_config.general_below,
+                        overview_comparer=overview_comparer, bands=bands)
     if comparer is not None:
-        from contract_review.agents.report_agent import ReportAgent
         teams = _teams(review, only)
         print(f"Final report: the report agent compares "
               f"{sum(len(ms) for _, ms in teams)} clause part(s) with {comparer.config.model} ...")
-        agent = ReportAgent(comparer, team_names=TEAM_NAMES, team_order=TEAM_ORDER,
-                            clause_name=_clause_name, where=_where,
-                            general_below=classify_config.general_below,
-                            overview_comparer=overview_comparer)
         result = agent.write(review, teams, retrieval_file=paths["retrieval"].name)
-        assessments, usage = result.assessments, result.usage
+        assessments, usage, advice = result.assessments, result.usage, result.advice
         paths["report"].write_text(result.text, encoding="utf-8")
+    agent.write_excel(review, paths["excel"], assessments=assessments, advice=advice)
     if args.json:
         paths["json"].write_text(to_json(review, bands=bands, only=only,
                                          assessments=assessments), encoding="utf-8")
@@ -450,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     for s, ms in _teams(review, only):
         print(f"  {TEAM_NAMES[s]}: {_team_sentence(ms, bands)}")
     print(f"\nRetrieval results: {paths['retrieval'].resolve()}")
+    print(f"Excel workbook:    {paths['excel'].resolve()}")
     if comparer is not None:
         print(f"Final report:      {paths['report'].resolve()}")
         print(f"AI usage:          {usage}")
