@@ -118,7 +118,8 @@ def test_band_limits_must_rise():
 def clean_env(monkeypatch):
     import os
     monkeypatch.setattr(os, "environ", dict(os.environ))
-    for var in ("REVIEW_WEAK_SCORE", "REVIEW_CLOSE_SCORE", "REVIEW_STRONG_SCORE"):
+    for var in ("REVIEW_WEAK_SCORE", "REVIEW_CLOSE_SCORE", "REVIEW_STRONG_SCORE",
+                "REPORT_FORMAT"):
         os.environ.pop(var, None)
 
 
@@ -348,6 +349,12 @@ def cli(tmp_path, monkeypatch, clean_env):
     return draft, settings, seen
 
 
+def as_json(cli):
+    """Settings file with REPORT_FORMAT=json (the setting, not an option)."""
+    _, settings, _ = cli
+    settings.write_text(settings.read_text() + "REPORT_FORMAT=json\n")
+
+
 def run_cli(cli, tmp_path, *extra):
     draft, settings, _ = cli
     out_dir = tmp_path / "out"
@@ -369,13 +376,24 @@ def test_excel_by_default_and_nothing_else(cli, tmp_path, capsys):
 
 
 def test_json_format_writes_only_the_json_report(cli, tmp_path, capsys):
-    code, out_dir = run_cli(cli, tmp_path, "--format", "json")
+    as_json(cli)
+    code, out_dir = run_cli(cli, tmp_path)
     (report,) = out_dir.iterdir()
     assert code == 0 and report.name.startswith("contract_draft_report_")
     assert report.suffix == ".json"
     doc = json.loads(report.read_text(encoding="utf-8"))
     assert doc["schema"] == "contract-review/report-1" and len(doc["sheets"]) == 5
     assert f"Report (JSON):     {report.resolve()}" in capsys.readouterr().out
+
+
+def test_format_comes_only_from_the_settings(cli, tmp_path, capsys):
+    _, settings, _ = cli
+    settings.write_text(settings.read_text() + "REPORT_FORMAT=pdf\n")
+    with pytest.raises(SystemExit):
+        run_cli(cli, tmp_path)
+    assert "REPORT_FORMAT must be one of excel, json, got 'pdf'" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["x.pdf", "--format", "json"])                 # no such option any more
 
 
 def test_default_folder_is_reports(cli, tmp_path, monkeypatch):
@@ -386,8 +404,8 @@ def test_default_folder_is_reports(cli, tmp_path, monkeypatch):
 
 
 def test_options_override_settings(cli, tmp_path):
-    code, out_dir = run_cli(cli, tmp_path, "--top-k", "1", "--section", "service",
-                            "--format", "json")
+    as_json(cli)
+    code, out_dir = run_cli(cli, tmp_path, "--top-k", "1", "--section", "service")
     doc = json.loads(next(out_dir.iterdir()).read_text(encoding="utf-8"))
     rows = [r for s in doc["sheets"] for r in s["rows"]]
     assert rows and all(r["filed_under"]["section"] == "service" for r in rows)
@@ -463,7 +481,8 @@ def _fake_comparer(monkeypatch, overview_ok=True):
 
 def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeypatch, capsys):
     calls = _fake_comparer(monkeypatch)
-    code, out_dir = run_cli(cli, tmp_path, "--llm", "--format", "json")
+    as_json(cli)
+    code, out_dir = run_cli(cli, tmp_path, "--llm")
     assert code == 0 and (calls["clauses"], calls["overview"]) == (4, 1)
     assert re.findall(r"- (P\d+) \[", calls["prompt"]) == ["P1", "P2", "P3", "P4"]
     names = sorted(p.name.split("_2")[0] + p.suffix for p in out_dir.iterdir())
@@ -500,7 +519,8 @@ def test_llm_excel_has_the_ai_columns(cli, tmp_path, monkeypatch):
 
 def test_report_survives_a_failed_last_call(cli, tmp_path, monkeypatch):
     _fake_comparer(monkeypatch, overview_ok=False)
-    code, out_dir = run_cli(cli, tmp_path, "--llm", "--format", "json")
+    as_json(cli)
+    code, out_dir = run_cli(cli, tmp_path, "--llm")
     doc = json.loads(next(out_dir.glob("*.json")).read_text(encoding="utf-8"))
     rows = [r for s in doc["sheets"] for r in s["rows"]]
     assert code == 0 and doc["summary"]["problem"] == "Claude declined to answer"
@@ -513,8 +533,9 @@ def test_cheaper_model_compares_and_the_main_model_suggests(cli, tmp_path, monke
     _, settings, _ = cli
     settings.write_text(settings.read_text() + "LLM_MODEL=gpt-6.2-astra\n"
                         "LLM_COMPARE_MODEL=gpt-6.2-sol\n")
+    as_json(cli)
     try:
-        code, out_dir = run_cli(cli, tmp_path, "--llm", "--format", "json")
+        code, out_dir = run_cli(cli, tmp_path, "--llm")
     finally:
         for var in ("LLM_MODEL", "LLM_COMPARE_MODEL"):
             os.environ.pop(var, None)

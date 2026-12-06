@@ -9,8 +9,8 @@
                        (report.py); code checks it before use
         always      3. the report document: one JSON document with five sheets
                        (report_document.py) - the report itself
-                    4. saved in the format asked for: the JSON file, or the Excel workbook
-                       converted from it (excel_report.py)
+                    4. saved in the format set by REPORT_FORMAT in .env: the JSON file, or
+                       the Excel workbook converted from it (excel_report.py)
 
 The AI steps need a comparer (only with --llm). Two models can share the work (.env):
     LLM_COMPARE_MODEL   the clause comparisons - many calls, so a cheaper model fits
@@ -37,9 +37,21 @@ from contract_review.retrieval.report_document import (
     save_json,
 )
 
-__all__ = ["FORMATS", "AIResult", "ReportAgent"]
+__all__ = ["FORMATS", "AIResult", "ReportAgent", "report_format"]
 
 FORMATS = {"excel": ".xlsx", "json": ".json"}
+
+
+def report_format(env_file: str | Path = ".env") -> str:
+    """REPORT_FORMAT from .env: excel (the default when it is not set) or json."""
+    import os
+
+    from dotenv import load_dotenv
+    load_dotenv(env_file, override=False)
+    fmt = (os.environ.get("REPORT_FORMAT") or "excel").strip().lower()
+    if fmt not in FORMATS:
+        raise ValueError(f"REPORT_FORMAT must be one of {', '.join(FORMATS)}, got {fmt!r}")
+    return fmt
 
 
 @dataclass(frozen=True)

@@ -1,17 +1,16 @@
 """review.py - review a contract draft against the knowledge base.
 
     python -m contract_review.retrieval.review drafts\\new_contract.pdf
-        -> reports\\new_contract_report_<date-time>.xlsx     the report as an Excel workbook
-    python -m contract_review.retrieval.review drafts\\new_contract.pdf --format json
-        -> reports\\new_contract_report_<date-time>.json     the same report as JSON
+        -> reports\\new_contract_report_<date-time>.xlsx     REPORT_FORMAT=excel in .env
+        -> reports\\new_contract_report_<date-time>.json     REPORT_FORMAT=json
     add --llm for the AI columns (and reports\\new_contract_llm_usage_<date-time>.csv)
     other options: --out-dir reports  --section service  --top-k 3  --min-score 0.5
 
 The report is built first as one JSON document (report_document.py): five sheets - Legal,
 Manufacturing, Service, Sustainability and "No close match" - one row per draft part, with the
 closest knowledge-base passages, their scores, the AI's verdict and suggestion (--llm) and the
-fields the reviewer fills in. --format decides how it is saved: the document itself (json), or
-converted to a workbook (excel, the default).
+fields the reviewer fills in. REPORT_FORMAT in .env decides how it is saved: the document
+itself (json), or converted to a workbook (excel, the default).
 
 The draft is processed in memory only; the report (and the token CSV) is all that is written.
 """
@@ -72,8 +71,6 @@ def main(argv: list[str] | None = None) -> int:
                                      description="Review a contract draft against the "
                                                  "knowledge base.")
     parser.add_argument("draft", help="the draft file (PDF, Word, ...)")
-    parser.add_argument("--format", choices=["excel", "json"], default="excel",
-                        help="how to save the report (default: excel)")
     parser.add_argument("--llm", action="store_true",
                         help="add the AI's verdicts and suggestions (sends the clauses and "
                              "their passages to the API of LLM_MODEL; needs OPENAI_API_KEY "
@@ -90,7 +87,12 @@ def main(argv: list[str] | None = None) -> int:
     draft = Path(args.draft)
     if not draft.is_file():
         parser.error(f"draft not found: {draft}")
-    paths = output_paths(draft, Path(args.out_dir), fmt=args.format)
+    from contract_review.agents.report_agent import report_format
+    try:
+        fmt = report_format(args.env_file)
+    except ValueError as exc:
+        parser.error(str(exc))
+    paths = output_paths(draft, Path(args.out_dir), fmt=fmt)
 
     from dataclasses import replace
 
@@ -148,12 +150,12 @@ def main(argv: list[str] | None = None) -> int:
             else [comparer, overview_comparer]
         write_usage_csv([r for c in comparers for r in c.call_log], paths["usage"])
     doc = agent.document(review, ai, only=only)          # the report, first as JSON
-    agent.save(doc, paths["report"], args.format)
+    agent.save(doc, paths["report"], fmt)
 
     print(f"Review of {review.source_file}")
     for s, ms in _teams(review, only):
         print(f"  {TEAM_NAMES[s]}: {_team_sentence(ms, bands)}")
-    label = {"excel": "Report (Excel):", "json": "Report (JSON):"}[args.format]
+    label = {"excel": "Report (Excel):", "json": "Report (JSON):"}[fmt]
     print(f"\n{label:<19}{paths['report'].resolve()}")
     if ai is not None:
         print(f"AI usage:          {ai.usage}")
