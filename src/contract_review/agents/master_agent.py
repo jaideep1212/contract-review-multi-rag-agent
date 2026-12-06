@@ -111,7 +111,8 @@ class MasterAgent:
 
         review = DraftReview(doc_id=doc.doc_id, source_file=doc.source_file, run_id=run_id,
                              matches=matches, warnings=list(doc.warnings), sections=sections,
-                             agent_runs=runs, timings=timings)
+                             agent_runs=runs, timings=timings,
+                             section_best=_section_best(matches, candidates))
         if self.config.cache_size:
             self._cache[key] = review
             while len(self._cache) > self.config.cache_size:
@@ -194,3 +195,18 @@ class MasterAgent:
             matches.append(ClauseMatches(e.chunk, ranked))
         runs = [answers[s][1] for s in (*TEAM_SECTIONS, Section.GENERAL) if s in answers]
         return matches, runs
+
+
+def _section_best(matches: list[ClauseMatches], candidates: dict | None) -> dict[str, dict]:
+    """For every draft part: the most similar passage of each team section, taken from the
+    master's search of the whole knowledge base and the agents' answers (no extra search)."""
+    out: dict[str, dict] = {}
+    for m in matches:
+        cid = m.draft.metadata.chunk_id
+        best: dict[Section, SearchHit] = {}
+        for h in [*(candidates or {}).get(cid, []), *m.hits]:
+            s = h.chunk.metadata.section
+            if s in TEAM_SECTIONS and (s not in best or h.score > best[s].score):
+                best[s] = h
+        out[cid] = best
+    return out
