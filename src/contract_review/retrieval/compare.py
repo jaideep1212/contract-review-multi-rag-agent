@@ -317,14 +317,15 @@ class ClauseComparer:
             return None
         return (self.input_tokens * price[0] + self.output_tokens * price[1]) / 1_000_000
 
-    def ask(self, system: str, content: str, output_format):
+    def ask(self, system: str, content: str, output_format, *, max_tokens: int | None = None):
         """One structured call to the model: (parsed answer, None) or (None, why it failed).
         Shared by the clause comparison and the final report (report.py)."""
+        limit = max_tokens or self.config.max_tokens
         if self.provider == "openai":
-            return self._ask_openai(system, content, output_format)
+            return self._ask_openai(system, content, output_format, limit)
         try:
             response = self._client.messages.parse(
-                model=self.config.model, max_tokens=self.config.max_tokens, system=system,
+                model=self.config.model, max_tokens=limit, system=system,
                 messages=[{"role": "user", "content": content}], output_format=output_format)
         except Exception as exc:                        # network, rate limit, bad key ...
             return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})"
@@ -339,10 +340,10 @@ class ClauseComparer:
             return None, "the answer did not have the expected structure"
         return parsed, None
 
-    def _ask_openai(self, system: str, content: str, output_format):
+    def _ask_openai(self, system: str, content: str, output_format, limit: int):
         kwargs = {"model": self.config.model, "instructions": system,
                   "input": [{"role": "user", "content": content}],
-                  "text_format": output_format, "max_output_tokens": self.config.max_tokens,
+                  "text_format": output_format, "max_output_tokens": limit,
                   "store": False}                       # confidential: do not keep the response
         if self.config.reasoning_effort:
             kwargs["reasoning"] = {"effort": self.config.reasoning_effort}

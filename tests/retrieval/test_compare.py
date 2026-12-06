@@ -292,6 +292,13 @@ def test_openai_tokens_and_cost():
     assert c.estimated_cost_usd == pytest.approx((10_000 * 8 + 2_000 * 40) / 1e6)
 
 
+def test_a_call_can_allow_a_longer_answer():
+    c, client = gpt(openai_reply(answer()))
+    c.ask("sys", "content", ClaudeAnswer, max_tokens=16000)
+    c.assess(MATCH)
+    assert [r["max_output_tokens"] for r in client.requests] == [16000, 8000]
+
+
 def test_overview_call_goes_through_openai_too():
     from contract_review.retrieval.report import Overview
     ov = Overview(executive_summary="ok", teams=[], priorities=[])
