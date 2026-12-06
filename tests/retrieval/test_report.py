@@ -2,7 +2,6 @@
 
 A fake comparer stands in for Claude, so no API key, network or cost is involved.
 """
-from datetime import datetime
 from types import SimpleNamespace
 
 from contract_review.common.models import Chunk as ChunkModel
@@ -20,7 +19,6 @@ from contract_review.retrieval.report import (
     Priority,
     TeamSummary,
     group_clauses,
-    render_report,
     write_overview,
 )
 
@@ -98,13 +96,6 @@ def overview(**kw):
             "priorities": [Priority(clause_id="C2", reason="P1 response time differs.")]}
     data.update(kw)
     return Overview(**data)
-
-
-def report(result, **kw):
-    review = SimpleNamespace(source_file="draft.pdf")
-    return render_report(review, groups(), result, model="claude-opus-5-5",
-                         team_names=TEAM_NAMES, where=where, created=datetime(2026, 11, 30),
-                         **kw)
 
 
 # ---------- Grouping ----------
@@ -203,66 +194,3 @@ def test_without_parts_the_call_is_unchanged():
     result = write_overview(comparer, groups())
     assert comparer.max_tokens is None and result.advice == {}
     assert " P1 [" not in comparer.seen[0][1]
-
-
-# ---------- The report ----------
-
-def test_report_has_its_sections_in_order():
-    text = report(write_overview(FakeComparer(overview()), groups()),
-                  retrieval_file="draft_retrieval_1.txt", usage_note="5 calls, about $0.04")
-    order = ["CONTRACT DRAFT REVIEW - FINAL REPORT", "WHAT THE RESULTS MEAN",
-             "EXECUTIVE SUMMARY", "REVIEW FIRST", "NOT FOUND IN THE KNOWLEDGE BASE",
-             "SUMMARY BY TEAM", "\nLEGAL\n", "\nSERVICE\n", "\nSUSTAINABILITY\n", "AI usage:"]
-    positions = [text.index(s) for s in order]
-    assert positions == sorted(positions)
-    assert "draft_retrieval_1.txt" in text and "suggestion written by an AI model" in text
-
-
-def test_not_found_section_lists_uncovered_parts_by_team():
-    text = report(write_overview(FakeComparer(overview()), groups()))
-    section = text[text.index("NOT FOUND IN THE KNOWLEDGE BASE"):text.index("SUMMARY BY TEAM")]
-    assert "Sustainability (1):" in section
-    assert '- Clause 5.2 - Packaging: "Packaging must be free of PVC."' in section
-    assert "No document deals with PVC in packaging." in section
-    assert "Liability" not in section and "Service" not in section
-
-
-def test_not_found_section_says_none_when_all_is_covered():
-    a = assessments()
-    a[PACKAGING.draft.metadata.chunk_id] = Assessment("consistent", "Covered.")
-    g = group_clauses(TEAMS, a, name, list(TEAM_NAMES))
-    text = render_report(SimpleNamespace(source_file="d.pdf"), g,
-                         write_overview(FakeComparer(overview()), g), model="m",
-                         team_names=TEAM_NAMES, where=where)
-    assert "None: every part of the draft is dealt with" in text
-
-
-def test_priorities_use_names_and_reasons():
-    text = report(write_overview(FakeComparer(overview()), groups()))
-    first = text[text.index("REVIEW FIRST"):text.index("NOT FOUND")]
-    assert "1. Clause 4.2 - Service Levels (Service)" in first
-    assert "P1 response time differs." in first
-
-
-def test_a_clause_appears_once_with_all_its_rows():
-    text = report(write_overview(FakeComparer(overview()), groups()))
-    service = text[text.index("\nSERVICE\n"):text.index("\nSUSTAINABILITY\n")]
-    assert service.count("Clause 4.2 - Service Levels") == 1
-    assert 'Table row: "P1 | two hours"' in service and 'Table row: "P2 | one day"' in service
-    assert 'the draft says "two hours"; the knowledge base says "one hour" ' \
-           "(service/terms.pdf, page 1)" in " ".join(service.split())
-
-
-def test_failed_overview_falls_back_to_code_lists():
-    text = " ".join(report(write_overview(FakeComparer(problem="Claude declined to answer"),
-                                          groups())).split())
-    assert "Not available: Claude declined to answer. The clause results below are complete." \
-        in text
-    assert "- Clause 4.2 - Service Levels (Service)" in text        # review-first from code
-    assert "Clause 2.3 - Liability" in text
-
-
-def test_team_counts_in_summary():
-    text = report(write_overview(FakeComparer(overview()), groups()))
-    assert "Service: 1 clause(s) - 1 deviate." in " ".join(text.split())
-    assert "Response time is too slow." in text

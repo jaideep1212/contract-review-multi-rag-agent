@@ -6,7 +6,6 @@ command-line test replaces the draft parser, so no unstructured or model downloa
 import json
 import re
 import zlib
-from pathlib import Path
 
 import pytest
 
@@ -26,13 +25,7 @@ from contract_review.common.models import (  # noqa: E402
 from contract_review.pipeline.chunk import chunk  # noqa: E402
 from contract_review.pipeline.embed import EmbedConfig, Embedder  # noqa: E402
 from contract_review.pipeline.vector_store import VectorStore, VectorStoreConfig  # noqa: E402
-from contract_review.retrieval.review import (  # noqa: E402
-    Bands,
-    main,
-    output_paths,
-    render_retrieval,
-    to_json,
-)
+from contract_review.retrieval.review import Bands, main, output_paths  # noqa: E402
 
 DIM = 64
 
@@ -143,104 +136,7 @@ def test_bad_band_setting_refused(clean_env, tmp_path):
         Bands.from_env(f)
 
 
-# ---------- Retrieval results file (no AI) ----------
-
-def test_retrieval_file_explains_itself_and_uses_no_ai(review):
-    text = render_retrieval(review)
-    flat = " ".join(text.split())
-    assert text.startswith("=" * 100 + "\nCONTRACT DRAFT REVIEW - RETRIEVAL RESULTS")
-    assert "No AI model was used to write it." in flat
-    assert "HOW TO READ THIS REPORT" in text
-    assert "Very close match (similarity 0.85 or more)" in flat
-    assert "It does not mean Vestas already agrees to the clause" in flat
-    assert "AI COMPARISON" not in text
-
-
-def test_retrieval_file_names_the_final_report_when_there_is_one(review):
-    text = " ".join(render_retrieval(review, report_file="draft_report_1.txt").split())
-    assert "The final report, written from these results, is draft_report_1.txt." in text
-
-
-def test_every_passage_has_its_meaning_in_words(review):
-    flat = " ".join(render_retrieval(review).split())
-    assert re.search(r"1\. Very close match \(similarity 0\.9\d\) - covers the same point in "
-                     r"very similar words", flat)
-    assert "Verdict: WELL SUPPORTED" in flat
-    assert "Verdict: NOT SUPPORTED BY THE KNOWLEDGE BASE" in flat
-
-
-def test_plain_names_instead_of_codes(review):
-    text = render_retrieval(review)
-    assert "From: Service terms/service_terms.pdf, page 4, clause 4.2 (technical document)" \
-        in text
-    assert "Clause 4.2 - Service Levels (one row of a table)" in text
-    assert "[technical_doc]" not in text and "§" not in text
-
-
-def test_not_found_parts_are_listed_separately(review):
-    text = render_retrieval(review)
-    section = text[text.index("NOT FOUND IN THE KNOWLEDGE BASE (no real match)"):
-                   text.index("ONLY PARTLY FOUND")]
-    assert "- General (team not certain): Clause 5.2 - Packaging: \"Packaging must be free of PVC" \
-        in section
-    assert "Clause 2.3" not in section                         # that one was found
-
-
-def test_only_partly_found_parts_are_listed_separately(review):
-    text = render_retrieval(review)
-    start = text.index("ONLY PARTLY FOUND")
-    section = text[start:text.index("\n" + "=" * 100, start)]
-    assert "Service: Clause 4.2 - Service Levels (one row of a table)" in section
-
-
-def test_empty_lists_say_none(review):
-    text = render_retrieval(review, bands=Bands(strong=0.3, close=0.2, weak=0.1))
-    section = text[text.index("ONLY PARTLY FOUND"):]
-    assert section.splitlines()[2] == "  None."
-
-
-def test_summary_in_sentences(review):
-    text = render_retrieval(review)
-    assert "General (team not certain): 1 clause: 0 well supported, 0 partly supported, 1 not " \
-        "supported." in " ".join(text.split())
-
-
-def test_teams_in_order_and_full_draft_text(review):
-    text = render_retrieval(review)
-    positions = [text.index(f"\n{team}\n") for team in ("LEGAL", "SERVICE",
-                                                         "GENERAL (TEAM NOT CERTAIN)")]
-    assert positions == sorted(positions)
-    assert "The draft says:\n    The Supplier shall respond to P1 incidents within two hours." \
-        in text
-
-
-def test_band_limits_change_the_words(review):
-    strict = render_retrieval(review, bands=Bands(strong=0.99, close=0.98, weak=0.97))
-    assert "Very close match (similarity" not in strict
-
-
-def test_one_team_only(review):
-    text = render_retrieval(review, only=Section.LEGAL)
-    assert "\nLEGAL\n" in text and "\nSERVICE\n" not in text
-
-
-def test_long_passages_are_shortened():
-    from contract_review.retrieval.review import _passage
-    assert _passage("word " * 200, 50).endswith("…") and len(_passage("word " * 200, 50)) == 50
-
-
-# ---------- Section of each clause ----------
-
-def test_every_clause_has_its_section_and_confidence(review):
-    text = render_retrieval(review)
-    part = text[text.index("SECTION OF EACH CLAUSE"):text.index("SUMMARY BY TEAM")]
-    assert re.search(r"^- Clause 2\.3 - Liability: Legal \((0\.9\d|1\.00)\)$", part, re.M)
-    assert re.search(r"^- Clause 4\.2 - Service Levels: Service \((0\.9\d|1\.00)\)$", part,
-                     re.M)
-    assert re.search(r"^- Clause 5\.2 - Packaging: General \(0\.\d\d\)\n    Reason: ", part,
-                     re.M)
-    assert "Votes" not in part
-
+# ---------- Sections ----------
 
 def test_one_clause_one_section(review):
     """All parts of a clause (text and table rows) are filed together."""
@@ -250,39 +146,179 @@ def test_one_clause_one_section(review):
         "semantic_similarity"}
 
 
-def test_general_limit_is_shown(review):
-    flat = " ".join(render_retrieval(review, general_below=0.75).split())
-    assert "Below 0.75 a clause is General" in flat
+# ---------- The report document (JSON) ----------
+
+def _doc(review, **kw):
+    from contract_review.retrieval.report_document import build_report
+    return build_report(review, **kw)
 
 
-# ---------- JSON ----------
+def _sheet(doc, name):
+    return next(s for s in doc["sheets"] if s["name"] == name)
 
-def test_json(review):
-    data = json.loads(to_json(review))
-    service = next(t for t in data["teams"] if t["team"] == "service")
-    first = service["clauses"][0]
-    assert first["verdict"] == "Well supported" and first["ai"] is None
-    assert first["matches"][0]["match"] == "Very close match"
-    assert first["matches"][0]["source_file"] == "Service terms/service_terms.pdf"
-    assert {"team": "general", "clauses": 1, "very_close": 0, "close": 0,
-            "partial": 0, "none": 1} in data["summary"]
-    packaging = next(d for d in data["sections"] if "Packaging" in d["clause"])
-    assert packaging["section"] == "general" and packaging["confidence"] < 0.6
-    assert packaging["nothing_close_enough"] > 0.5
+
+def test_document_has_the_five_sheets_and_the_choices(review):
+    doc = _doc(review)
+    assert doc["schema"] == "contract-review/report-1"
+    assert [s["name"] for s in doc["sheets"]] == ["Legal", "Manufacturing", "Service",
+                                                  "Sustainability", "No close match"]
+    assert doc["choices"]["use"] == [{"value": "knowledge_base", "label": "Knowledge base"},
+                                     {"value": "draft_contract", "label": "Draft contract"}]
+    assert [c["value"] for c in doc["choices"]["section"]] == [
+        "legal", "manufacturing", "service", "sustainability"]
+    assert doc["ai"] is None and doc["summary"] is None
+    assert doc["settings"]["close_match_limit"] == 0.70
+    json.dumps(doc)                                          # plain JSON all the way
+
+
+def test_team_row_has_passage_score_source_and_reviewer_fields(review):
+    row = next(r for r in _sheet(_doc(review), "Service")["rows"]
+               if "P1 incidents" in r["draft_text"])
+    assert row["id"].startswith("P") and row["clause"] == "Clause 4.2 - Service Levels"
+    assert row["filed_under"]["section"] == "service" and row["filed_under"]["confidence"] >= 0.6
+    (best,) = row["matches"]
+    assert best["section"] == "service" and best["score"] >= 0.70
+    assert best["band"] in ("very_close", "close")
+    assert best["source"]["label"].startswith("Service terms/service_terms.pdf, page 4")
+    assert (best["source"]["file"], best["source"]["page"]) == (
+        "Service terms/service_terms.pdf", 4)
+    assert row["reviewer"] == {"use": None, "section": None, "notes": ""}
+    assert row["ai"] is None and row["ai_suggestion"] is None
+
+
+def test_columns_describe_the_sheet_for_any_viewer(review):
+    sheet = _sheet(_doc(review), "Service")
+    cols = {c["label"]: c for c in sheet["columns"]}
+    assert cols["Similarity score"] == {"key": "matches.0.score", "label": "Similarity score",
+                                        "type": "score", "width": 11}
+    assert cols["Final contract should use"]["type"] == "input_choice"
+    assert cols["Final contract should use"]["choices"] == "use"
+    assert cols["Reviewer notes"]["type"] == "input_text"
+    assert "Section in final contract" not in cols
+
+
+def test_parts_below_the_limit_go_to_no_close_match_with_two_teams(review):
+    doc = _doc(review)
+    sheet = _sheet(doc, "No close match")
+    pvc = next(r for r in sheet["rows"] if "PVC" in r["draft_text"])
+    assert pvc["filed_under"]["section"] == "general"
+    assert pvc["why_here"].startswith("No team reached 0.60 confidence")
+    assert {m["section"] for m in pvc["matches"]} == {"legal", "service"}
+    assert pvc["matches"][0]["score"] >= pvc["matches"][1]["score"]
+    labels = [c["label"] for c in sheet["columns"]]
+    assert labels[-3:] == ["Section in final contract", "Final contract should use",
+                           "Reviewer notes"]
+
+
+def test_every_part_once_with_ids_in_draft_order(review):
+    doc = _doc(review)
+    rows = [r for s in doc["sheets"] for r in s["rows"]]
+    assert len(rows) == len(review.matches)
+    assert sorted(r["id"] for r in rows) == sorted(f"P{i}" for i in
+                                                  range(1, len(review.matches) + 1))
+
+
+def test_ai_results_go_into_the_rows(review):
+    from contract_review.retrieval.compare import Assessment, Difference
+    from contract_review.retrieval.report import PartAdvice
+    m = next(m for m in review.matches if "P1 incidents" in m.draft.text)
+    cid = m.draft.metadata.chunk_id
+    a = {cid: Assessment("deviates", "Two hours instead of one.", differences=[Difference(
+        topic="P1 response", draft_says="two hours", knowledge_base_says="one hour",
+        passage=1)])}
+    advice = {cid: PartAdvice(part_id="P2", use="knowledge_base", section="service",
+                              reason="The terms require one hour.")}
+    doc = _doc(review, assessments=a, advice=advice, ai_info={"calls": 2})
+    sheet = _sheet(doc, "Service")
+    row = next(r for r in sheet["rows"] if r["chunk_id"] == cid)
+    assert row["ai"]["verdict"] == "deviates" and row["ai"]["verdict_label"] == "Deviates"
+    assert row["ai"]["explanation"].startswith("Two hours instead of one.\n- P1 response")
+    assert row["ai"]["differences"][0]["knowledge_base_says"] == "one hour"
+    assert row["ai_suggestion"] == {"use": "knowledge_base", "section": "service",
+                                    "reason": "The terms require one hour."}
+    assert row["reviewer"]["use"] is None                        # left to the reviewer
+    labels = [c["label"] for c in sheet["columns"]]
+    assert labels[-6:] == ["AI verdict", "AI explanation", "AI suggests: use", "AI reason",
+                           "Final contract should use", "Reviewer notes"]
+    assert doc["ai"] == {"calls": 2}
+
+
+def test_one_team_only(review):
+    doc = _doc(review, only=Section.LEGAL)
+    assert _sheet(doc, "Legal")["rows"] and not _sheet(doc, "Service")["rows"]
+
+
+# ---------- Excel, converted from the document ----------
+
+def _workbook(review, tmp_path, **kw):
+    from openpyxl import load_workbook
+
+    from contract_review.retrieval.excel_report import write_workbook
+    return load_workbook(write_workbook(_doc(review, **kw), tmp_path / "r.xlsx"))
+
+
+def _rows(ws):
+    header = [c.value for c in ws[4]]
+    return header, [dict(zip(header, [c.value for c in row], strict=True))
+                    for row in ws.iter_rows(min_row=5)
+                    if row[0].value and row[0].value != "No draft parts on this sheet."]
+
+
+def test_workbook_follows_the_document(review, tmp_path):
+    wb = _workbook(review, tmp_path)
+    assert wb.sheetnames == ["Legal", "Manufacturing", "Service", "Sustainability",
+                             "No close match"]
+    header, rows = _rows(wb["Service"])
+    assert header == ["Id", "Clause", "Part", "Draft text", "Section confidence",
+                      "Closest knowledge-base passage", "Source", "Similarity score", "Match",
+                      "Final contract should use", "Reviewer notes"]
+    first = next(r for r in rows if "P1 incidents" in r["Draft text"])
+    assert first["Source"].startswith("Service terms/service_terms.pdf, page 4")
+    assert first["Similarity score"] >= 0.70 and first["Match"] in ("Very close match",
+                                                                    "Close match")
+    ws = wb["Service"]
+    assert [dv.formula1 for dv in ws.data_validations.dataValidation] == [
+        '"Knowledge base,Draft contract"']
+    assert ws.cell(row=5, column=8).number_format == "0.00"
+    assert ws["A2"].value.startswith("Yellow columns are for the reviewer")
+
+
+def test_no_close_match_sheet_in_excel(review, tmp_path):
+    wb = _workbook(review, tmp_path)
+    _, rows = _rows(wb["No close match"])
+    pvc = next(r for r in rows if "PVC" in r["Draft text"])
+    assert {pvc["Best section"], pvc["2nd section"]} == {"Legal", "Service"}
+    choices = {dv.formula1 for dv in wb["No close match"].data_validations.dataValidation}
+    assert choices == {'"Legal,Manufacturing,Service,Sustainability"',
+                       '"Knowledge base,Draft contract"'}
+    assert sum(len(_rows(wb[s])[1]) for s in wb.sheetnames) == len(review.matches)
+    assert wb["Manufacturing"]["A5"].value == "No draft parts on this sheet."
+
+
+def test_choice_values_show_as_labels_in_excel(review, tmp_path):
+    from openpyxl import load_workbook
+
+    from contract_review.retrieval.excel_report import write_workbook
+    doc = _doc(review)
+    row = _sheet(doc, "Service")["rows"][0]
+    row["reviewer"].update(use="draft_contract", notes="Agreed with Legal.")  # as a web page would
+    wb = load_workbook(write_workbook(doc, tmp_path / "edited.xlsx"))
+    _, rows = _rows(wb["Service"])
+    assert (rows[0]["Final contract should use"], rows[0]["Reviewer notes"]) == (
+        "Draft contract", "Agreed with Legal.")
 
 
 # ---------- Output names ----------
 
-def test_output_names_match_and_share_a_time_stamp(tmp_path):
+def test_output_names_share_a_time_stamp(tmp_path):
     from datetime import datetime
-    paths = output_paths(tmp_path / "contract_draft.pdf", tmp_path / "reports",
-                         datetime(2026, 11, 30, 14, 21, 45))
-    assert {k: p.name for k, p in paths.items()} == {
-        "retrieval": "contract_draft_retrieval_20261130-142145.txt",
-        "report": "contract_draft_report_20261130-142145.txt",
-        "excel": "contract_draft_report_20261130-142145.xlsx",
-        "usage": "contract_draft_llm_usage_20261130-142145.csv",
-        "json": "contract_draft_review_20261130-142145.json"}
+    when = datetime(2026, 11, 30, 14, 21, 45)
+    names = {k: p.name for k, p in output_paths(tmp_path / "contract_draft.pdf",
+                                                  tmp_path / "reports", when).items()}
+    assert names == {"report": "contract_draft_report_20261130-142145.xlsx",
+                     "usage": "contract_draft_llm_usage_20261130-142145.csv"}
+    as_json = output_paths(tmp_path / "contract_draft.pdf", tmp_path, when, fmt="json")
+    assert as_json["report"].name == "contract_draft_report_20261130-142145.json"
 
 
 # ---------- The command ----------
@@ -319,42 +355,42 @@ def run_cli(cli, tmp_path, *extra):
     return code, out_dir
 
 
-def test_without_llm_only_the_retrieval_file_is_written(cli, tmp_path, capsys):
+def test_excel_by_default_and_nothing_else(cli, tmp_path, capsys):
     code, out_dir = run_cli(cli, tmp_path, "--contract-id", "C-9")
     assert code == 0
-    (retrieval,) = out_dir.glob("contract_draft_retrieval_*.txt")
-    assert not list(out_dir.glob("*_report_*.txt"))
-    assert list(out_dir.glob("contract_draft_report_*.xlsx"))      # the workbook, always
-    assert "RETRIEVAL RESULTS" in retrieval.read_text(encoding="utf-8")
+    assert [p.name.split("_2")[0] for p in out_dir.iterdir()] == ["contract_draft_report"]
+    (xlsx,) = out_dir.glob("contract_draft_report_*.xlsx")
     screen = capsys.readouterr().out
-    assert "Service: 2 clauses:" in screen and f"Retrieval results: {retrieval.resolve()}" in screen
-    assert "Final report" not in screen and "HOW TO READ" not in screen
+    assert "Service: 2 clauses:" in screen and f"Report (Excel):    {xlsx.resolve()}" in screen
     _, _, seen = cli
     assert seen["root"] is None                                 # draft: nothing saved
     assert (seen["source"].doc_type, seen["source"].contract_id) == (
         DocType.CONTRACT_DRAFT, "C-9")
 
 
+def test_json_format_writes_only_the_json_report(cli, tmp_path, capsys):
+    code, out_dir = run_cli(cli, tmp_path, "--format", "json")
+    (report,) = out_dir.iterdir()
+    assert code == 0 and report.name.startswith("contract_draft_report_")
+    assert report.suffix == ".json"
+    doc = json.loads(report.read_text(encoding="utf-8"))
+    assert doc["schema"] == "contract-review/report-1" and len(doc["sheets"]) == 5
+    assert f"Report (JSON):     {report.resolve()}" in capsys.readouterr().out
+
+
 def test_default_folder_is_reports(cli, tmp_path, monkeypatch):
     draft, settings, _ = cli
     monkeypatch.chdir(tmp_path)
     assert main([str(draft), "--env-file", str(settings)]) == 0
-    assert list((tmp_path / "reports").glob("contract_draft_retrieval_*.txt"))
-
-
-def test_json_and_print(cli, tmp_path, capsys):
-    code, out_dir = run_cli(cli, tmp_path, "--json", "--print")
-    (j,) = out_dir.glob("contract_draft_review_*.json")
-    assert json.loads(j.read_text(encoding="utf-8"))["teams"]
-    assert "HOW TO READ THIS REPORT" in capsys.readouterr().out
+    assert list((tmp_path / "reports").glob("contract_draft_report_*.xlsx"))
 
 
 def test_options_override_settings(cli, tmp_path):
-    code, out_dir = run_cli(cli, tmp_path, "--top-k", "1", "--section", "service")
-    (retrieval,) = out_dir.glob("*_retrieval_*.txt")
-    text = retrieval.read_text(encoding="utf-8")
-    assert not re.findall(r"^  2\. ", text, flags=re.M)          # one passage per clause
-    assert "\nLEGAL\n" not in text and "\nSERVICE\n" in text
+    code, out_dir = run_cli(cli, tmp_path, "--top-k", "1", "--section", "service",
+                            "--format", "json")
+    doc = json.loads(next(out_dir.iterdir()).read_text(encoding="utf-8"))
+    rows = [r for s in doc["sheets"] for r in s["rows"]]
+    assert rows and all(r["filed_under"]["section"] == "service" for r in rows)
 
 
 def test_empty_knowledge_base_is_explained(cli, tmp_path, capsys):
@@ -371,7 +407,7 @@ def test_missing_draft(cli):
         main(["missing.pdf", "--env-file", str(settings)])
 
 
-# ---------- With --llm: the final report ----------
+# ---------- With --llm ----------
 
 def _fake_comparer(monkeypatch, overview_ok=True):
     from contract_review.retrieval import compare as compare_module
@@ -425,66 +461,79 @@ def _fake_comparer(monkeypatch, overview_ok=True):
     return calls
 
 
-def test_llm_writes_both_files_with_matching_names(cli, tmp_path, monkeypatch, capsys):
+def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeypatch, capsys):
     calls = _fake_comparer(monkeypatch)
-    code, out_dir = run_cli(cli, tmp_path, "--llm")
+    code, out_dir = run_cli(cli, tmp_path, "--llm", "--format", "json")
     assert code == 0 and (calls["clauses"], calls["overview"]) == (4, 1)
     assert re.findall(r"- (P\d+) \[", calls["prompt"]) == ["P1", "P2", "P3", "P4"]
-    (retrieval,) = out_dir.glob("contract_draft_retrieval_*.txt")
-    (report,) = out_dir.glob("contract_draft_report_*.txt")
-    assert retrieval.name.split("_retrieval_")[1] == report.name.split("_report_")[1]
-    retrieval_text = retrieval.read_text(encoding="utf-8")
-    report_text = report.read_text(encoding="utf-8")
-    assert "AI COMPARISON" not in retrieval_text and "consistent summary" not in retrieval_text
-    assert report.name in " ".join(retrieval_text.split())      # points to the report
-    assert retrieval.name in " ".join(report_text.split())      # and back
-    assert "Mostly consistent; packaging is not covered." in report_text
+    names = sorted(p.name.split("_2")[0] + p.suffix for p in out_dir.iterdir())
+    assert names == ["contract_draft_llm_usage.csv", "contract_draft_report.json"]
+    (report,) = out_dir.glob("*_report_*.json")
+    doc = json.loads(report.read_text(encoding="utf-8"))
+    rows = [r for s in doc["sheets"] for r in s["rows"]]
+    assert {r["ai"]["verdict"] for r in rows} == {"consistent", "not_covered"}
+    assert all(r["ai_suggestion"]["use"] == "knowledge_base" for r in rows)
+    assert all(r["ai_suggestion"]["reason"] == f"Reason for {r['id']}." for r in rows)
+    assert doc["summary"]["executive_summary"] == "Mostly consistent; packaging is not covered."
+    assert doc["summary"]["priorities"][0]["reason"] == "Check liability."
+    assert doc["ai"]["calls"] == 5 and doc["ai"]["comparison_model"]
     screen = capsys.readouterr().out
-    assert f"Final report:      {report.resolve()}" in screen and "about $0.04" in screen
+    assert "about $0.04" in screen and "Usage per call:" in screen
 
 
-def test_cheaper_model_compares_and_the_main_model_summarises(cli, tmp_path, monkeypatch,
-                                                              capsys):
+def test_llm_excel_has_the_ai_columns(cli, tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    _fake_comparer(monkeypatch)
+    _, out_dir = run_cli(cli, tmp_path, "--llm")
+    (xlsx,) = out_dir.glob("*_report_*.xlsx")
+    wb = load_workbook(xlsx)
+    header, rows = _rows(wb["Service"])
+    assert header[-6:] == ["AI verdict", "AI explanation", "AI suggests: use", "AI reason",
+                           "Final contract should use", "Reviewer notes"]
+    assert rows and all(r["AI suggests: use"] == "Knowledge base" for r in rows)
+    assert all(r["Final contract should use"] is None for r in rows)
+    _, rows = _rows(wb["No close match"])
+    pvc = next(r for r in rows if "PVC" in r["Draft text"])
+    assert (pvc["AI suggests: section"], pvc["AI verdict"]) == ("Sustainability",
+                                                                "Not covered")
+
+
+def test_report_survives_a_failed_last_call(cli, tmp_path, monkeypatch):
+    _fake_comparer(monkeypatch, overview_ok=False)
+    code, out_dir = run_cli(cli, tmp_path, "--llm", "--format", "json")
+    doc = json.loads(next(out_dir.glob("*.json")).read_text(encoding="utf-8"))
+    rows = [r for s in doc["sheets"] for r in s["rows"]]
+    assert code == 0 and doc["summary"]["problem"] == "Claude declined to answer"
+    assert all(r["ai"] for r in rows) and not any(r["ai_suggestion"] for r in rows)
+
+
+def test_cheaper_model_compares_and_the_main_model_suggests(cli, tmp_path, monkeypatch):
     import os
     calls = _fake_comparer(monkeypatch)
     _, settings, _ = cli
     settings.write_text(settings.read_text() + "LLM_MODEL=gpt-6.2-astra\n"
                         "LLM_COMPARE_MODEL=gpt-6.2-sol\n")
     try:
-        code, out_dir = run_cli(cli, tmp_path, "--llm")
+        code, out_dir = run_cli(cli, tmp_path, "--llm", "--format", "json")
     finally:
         for var in ("LLM_MODEL", "LLM_COMPARE_MODEL"):
             os.environ.pop(var, None)
     assert code == 0
     assert (calls["clause_model"], calls["overview_model"]) == ("gpt-6.2-sol", "gpt-6.2-astra")
-    (report,) = out_dir.glob("*_report_*.txt")
-    text = report.read_text(encoding="utf-8")
-    assert "Written by: gpt-6.2-astra (summary) and gpt-6.2-sol (clause comparisons)," in text
-    assert "sent to the OpenAI API to write it." in " ".join(text.split())
-    screen = capsys.readouterr().out
-    assert "with gpt-6.2-sol ..." in screen
-    assert "gpt-6.2-sol, 4 call(s)" in screen and "gpt-6.2-astra, 1 call(s)" in screen
-    assert "about $0.08 in all" in screen
+    doc = json.loads(next(out_dir.glob("*.json")).read_text(encoding="utf-8"))
+    assert (doc["ai"]["comparison_model"], doc["ai"]["suggestion_model"]) == (
+        "gpt-6.2-sol", "gpt-6.2-astra")
 
 
-def test_llm_report_lists_what_is_not_found(cli, tmp_path, monkeypatch):
+def test_usage_csv_lists_every_call(cli, tmp_path, monkeypatch):
+    import csv
     _fake_comparer(monkeypatch)
     _, out_dir = run_cli(cli, tmp_path, "--llm")
-    (report,) = out_dir.glob("*_report_*.txt")
-    text = report.read_text(encoding="utf-8")
-    section = text[text.index("NOT FOUND IN THE KNOWLEDGE BASE"):
-                   text.index("SECTION OF EACH CLAUSE")]
-    assert "General (team not certain) (1):" in section
-    assert "- Clause 5.2 - Packaging: \"Packaging must be free of PVC" in section
-
-
-def test_llm_report_survives_a_failed_overview(cli, tmp_path, monkeypatch):
-    _fake_comparer(monkeypatch, overview_ok=False)
-    code, out_dir = run_cli(cli, tmp_path, "--llm")
-    (report,) = out_dir.glob("*_report_*.txt")
-    text = " ".join(report.read_text(encoding="utf-8").split())
-    assert code == 0 and "Not available: Claude declined to answer." in text
-    assert "Clause 2.3 - Liability" in text                     # clause results still there
+    (usage,) = out_dir.glob("contract_draft_llm_usage_*.csv")
+    rows = list(csv.DictReader(usage.open(encoding="utf-8-sig")))
+    assert [r["purpose"] for r in rows[:-1]] == ["clause comparison"] * 4 + [
+        "overview and suggestions"]
+    assert rows[-1]["call"] == "TOTAL" and rows[-1]["total_tokens"] == "9800"
 
 
 def test_llm_without_key_stops_early(cli, tmp_path, capsys):
@@ -496,158 +545,14 @@ def test_llm_without_key_stops_early(cli, tmp_path, capsys):
     assert seen == {} and not out_dir.exists()                  # nothing read, nothing written
 
 
-def test_json_carries_the_ai_result_with_llm(cli, tmp_path, monkeypatch):
-    _fake_comparer(monkeypatch)
-    _, out_dir = run_cli(cli, tmp_path, "--llm", "--json")
-    (j,) = out_dir.glob("*.json")
-    data = json.loads(j.read_text(encoding="utf-8"))
-    statuses = {c["ai"]["status"] for t in data["teams"] for c in t["clauses"]}
-    assert statuses == {"consistent", "not_covered"}
 
-
-# ---------- The Excel workbook ----------
-
-def _workbook(review, tmp_path, **kw):
-    from openpyxl import load_workbook
-
-    from contract_review.retrieval.excel_report import write_workbook
-    from contract_review.retrieval.review import TEAM_NAMES, _clause_name, _where
-    path = write_workbook(review, tmp_path / "r.xlsx", bands=Bands(), team_names=TEAM_NAMES,
-                          clause_name=_clause_name, where=_where, **kw)
-    return load_workbook(path)
-
-
-def _rows(ws):
-    header = [c.value for c in ws[4]]
-    return header, [dict(zip(header, [c.value for c in row], strict=True))
-                    for row in ws.iter_rows(min_row=5)
-                    if row[0].value and row[0].value != "No draft parts on this sheet."]
-
-
-def test_workbook_has_the_five_sheets(review, tmp_path):
-    wb = _workbook(review, tmp_path)
-    assert wb.sheetnames == ["Legal", "Manufacturing", "Service", "Sustainability",
-                             "No close match"]
-
-
-def test_team_sheet_shows_closest_passage_score_and_reviewer_columns(review, tmp_path):
-    ws = _workbook(review, tmp_path)["Service"]
-    header, rows = _rows(ws)
-    assert header == ["Clause", "Part", "Draft text", "Closest knowledge-base passage", "Source",
-                      "Similarity score", "Match", "Final contract should use",
-                      "Reviewer notes"]
-    assert rows and all(r["Similarity score"] >= 0.70 for r in rows)
-    first = rows[0]
-    assert first["Draft text"].startswith("The Supplier shall respond to P1 incidents")
-    assert first["Source"].startswith("Service terms/service_terms.pdf, page 4")
-    assert first["Match"] in ("Very close match", "Close match")
-    choices = [dv.formula1 for dv in ws.data_validations.dataValidation]
-    assert choices == ['"Knowledge base,Draft contract"']
-    assert ws.cell(row=5, column=6).number_format == "0.00"
-    assert ws["A2"].value.startswith("Yellow columns are for the reviewer")
-
-
-def test_parts_below_the_limit_go_to_the_no_match_sheet_with_two_teams(review, tmp_path):
-    wb = _workbook(review, tmp_path)
-    header, rows = _rows(wb["No close match"])
-    assert header[-3:] == ["Section in final contract", "Final contract should use",
-                           "Reviewer notes"]
-    pvc = next(r for r in rows if "PVC" in r["Draft text"])
-    assert pvc["Filed under"].startswith("General")
-    assert pvc["Why it is here"].startswith("No team reached 0.60 confidence")
-    assert {pvc["Best section"], pvc["2nd section"]} == {"Legal", "Service"}
-    assert pvc["Best score"] >= pvc["2nd score"]
-    every_team_row = [r["Draft text"] for s in ("Legal", "Service")
-                      for r in _rows(wb[s])[1]]
-    assert pvc["Draft text"] not in every_team_row               # each part once
-    choices = {dv.formula1 for dv in wb["No close match"].data_validations.dataValidation}
-    assert choices == {'"Legal,Manufacturing,Service,Sustainability"',
-                       '"Knowledge base,Draft contract"'}
-
-
-def test_every_draft_part_appears_once(review, tmp_path):
-    wb = _workbook(review, tmp_path)
-    n = sum(len(_rows(wb[s])[1]) for s in wb.sheetnames)
-    assert n == len(review.matches)
-
-
-def test_empty_sheet_says_so(review, tmp_path):
-    ws = _workbook(review, tmp_path)["Manufacturing"]
-    assert ws["A5"].value == "No draft parts on this sheet."
-
-
-def test_ai_columns_with_llm(review, tmp_path):
-    from contract_review.retrieval.compare import Assessment, Difference
-    m = next(m for m in review.matches if "P1 incidents" in m.draft.text)
-    a = {m.draft.metadata.chunk_id: Assessment(
-        "deviates", "Two hours instead of one.", differences=[Difference(
-            topic="P1 response", draft_says="two hours", knowledge_base_says="one hour",
-            passage=1)])}
-    header, rows = _rows(_workbook(review, tmp_path, assessments=a)["Service"])
-    assert "AI verdict" in header and "AI explanation" in header
-    row = next(r for r in rows if "P1 incidents" in r["Draft text"])
-    assert row["AI verdict"] == "Deviates"
-    assert row["AI explanation"].startswith("Two hours instead of one.\n- P1 response: the "
-                                            "draft says \"two hours\"")
-
-
-def test_the_report_agent_writes_the_workbook(cli, tmp_path, monkeypatch):
+def test_report_agent_without_a_model(review, tmp_path):
     from contract_review.agents.report_agent import ReportAgent
-    calls = []
-    original = ReportAgent.write_excel
-
-    def spy(self, review, path, **kw):
-        calls.append((self.comparer, Path(path).suffix))
-        return original(self, review, path, **kw)
-    monkeypatch.setattr(ReportAgent, "write_excel", spy)
-    code, _ = run_cli(cli, tmp_path)
-    assert code == 0 and calls == [(None, ".xlsx")]              # without --llm: no AI
-
-
-def test_report_agent_needs_a_model_only_for_the_text(review, tmp_path):
-    from contract_review.agents.report_agent import ReportAgent
-    from contract_review.retrieval.review import TEAM_NAMES, TEAM_ORDER, _clause_name, _where
-    agent = ReportAgent(None, team_names=TEAM_NAMES, team_order=TEAM_ORDER,
-                        clause_name=_clause_name, where=_where)
-    assert agent.write_excel(review, tmp_path / "w.xlsx").exists()
-    with pytest.raises(ValueError, match="needs an AI model"):
-        agent.write(review, [])
-
-
-def test_last_call_fills_the_ai_suggestion_columns(cli, tmp_path, monkeypatch):
-    from openpyxl import load_workbook
-    _fake_comparer(monkeypatch)
-    _, out_dir = run_cli(cli, tmp_path, "--llm")
-    (xlsx,) = out_dir.glob("*_report_*.xlsx")
-    wb = load_workbook(xlsx)
-    header, rows = _rows(wb["Service"])
-    assert header[-4:] == ["AI suggests: use", "AI reason", "Final contract should use",
-                           "Reviewer notes"]
-    assert rows and all(r["AI suggests: use"] == "Knowledge base" for r in rows)
-    assert all(r["AI reason"].startswith("Reason for P") for r in rows)
-    assert all(r["Final contract should use"] is None for r in rows)   # left to the reviewer
-    header, rows = _rows(wb["No close match"])
-    pvc = next(r for r in rows if "PVC" in r["Draft text"])
-    assert (pvc["AI suggests: section"], pvc["AI suggests: use"]) == ("Sustainability",
-                                                                      "Knowledge base")
-
-
-def test_llm_writes_a_csv_of_every_call(cli, tmp_path, monkeypatch, capsys):
-    import csv
-    _fake_comparer(monkeypatch)
-    _, out_dir = run_cli(cli, tmp_path, "--llm")
-    (usage,) = out_dir.glob("contract_draft_llm_usage_*.csv")
-    rows = list(csv.DictReader(usage.open(encoding="utf-8-sig")))
-    assert [r["purpose"] for r in rows[:-1]] == ["clause comparison"] * 4 + [
-        "overview and suggestions"]
-    assert [r["call"] for r in rows] == ["1", "2", "3", "4", "5", "TOTAL"]
-    total = rows[-1]
-    assert (total["input_tokens"], total["output_tokens"], total["total_tokens"]) == (
-        "8000", "1800", "9800")
-    assert total["item"] == "5 call(s)" and total["status"] == "5 ok"
-    assert f"Usage per call:    {usage.resolve()}" in capsys.readouterr().out
-
-
-def test_no_usage_csv_without_llm(cli, tmp_path):
-    _, out_dir = run_cli(cli, tmp_path)
-    assert not list(out_dir.glob("*_llm_usage_*"))
+    agent = ReportAgent()
+    doc = agent.document(review)
+    assert agent.save(doc, tmp_path / "w.xlsx").exists()
+    assert agent.save(doc, tmp_path / "w.json", "json").exists()
+    with pytest.raises(ValueError, match="need a model"):
+        agent.assess(review, [])
+    with pytest.raises(ValueError, match="unknown report format"):
+        agent.save(doc, tmp_path / "w.pdf", "pdf")

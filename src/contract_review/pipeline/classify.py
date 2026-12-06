@@ -43,7 +43,7 @@ from pathlib import Path
 from contract_review.common.models import Chunk, ClassificationMethod, DocType, Section
 
 __all__ = ["ClassifyConfig", "ClauseSection", "SectionClassifier", "TEAM_SECTIONS",
-           "clause_key", "clause_title", "evaluate", "main", "render_sections"]
+           "clause_key", "clause_title", "evaluate", "main"]
 
 TEAM_SECTIONS = (Section.LEGAL, Section.MANUFACTURING, Section.SERVICE, Section.SUSTAINABILITY)
 ENV_NAMES = {"general_below": "CLASSIFY_GENERAL_BELOW", "neighbours": "CLASSIFY_NEIGHBOURS",
@@ -268,27 +268,6 @@ def _average(parts: Sequence[Scores]) -> Scores:
               for s in TEAM_SECTIONS}
     return Scores(shares, max(p.voters for p in parts), unmatched,
                   max(tops) if tops else None)
-
-
-# ---------- Text for the reports ----------
-
-def render_sections(decisions: Sequence[ClauseSection], team_names: dict,
-                    general_below: float, width: int = 100) -> list[str]:
-    """One line per clause: its team and confidence; the reason too when it is General."""
-    import textwrap
-    out = ["SECTION OF EACH CLAUSE", "-" * width]
-    out += textwrap.wrap("Team each clause was linked to, by meaning, with the confidence "
-                         f"(0 to 1). Below {general_below:.2f} a clause is General and is "
-                         "compared with every team's documents.", width)
-    out.append("")
-    for d in decisions:
-        team = team_names[d.section].split(" (")[0]
-        out += textwrap.wrap(f"- {d.title}: {team} ({d.confidence:.2f})", width,
-                             subsequent_indent="    ")
-        if d.section == Section.GENERAL:
-            out += textwrap.wrap(f"Reason: {d.reason}.", width, initial_indent="    ",
-                                 subsequent_indent="    ")
-    return out
 
 
 # ---------- How good is it? ----------

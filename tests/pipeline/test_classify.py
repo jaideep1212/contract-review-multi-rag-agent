@@ -28,7 +28,6 @@ from contract_review.pipeline.classify import (  # noqa: E402
     clause_key,
     evaluate,
     main,
-    render_sections,
 )
 from contract_review.pipeline.embed import EmbedConfig, Embedder  # noqa: E402
 from contract_review.pipeline.vector_store import VectorStore, VectorStoreConfig  # noqa: E402
@@ -239,22 +238,6 @@ def test_clauses_follow_the_drafts_headings():
     a = SimpleNamespace(metadata=SimpleNamespace(heading_path=["4 X", "4.2 Y"], chunk_id="a"))
     b = SimpleNamespace(metadata=SimpleNamespace(heading_path=[], chunk_id="b"))
     assert clause_key(a) == ("4 X", "4.2 Y") and clause_key(b) == ("#", "b")
-
-
-# ---------- Report text ----------
-
-def test_report_lists_every_clause_with_its_confidence(setup):
-    _, decisions = classify(setup,
-                            ("liability cap indemnity damages", ["7 Service Commitments"]),
-                            ("bananas oranges apples pears", ["8 Fruit"]))
-    lines = render_sections(decisions, NAMES, 0.60)
-    text = "\n".join(lines)
-    assert re.search(r"^- Clause 7 - Service Commitments: Legal \((0|1)\.\d\d\)$", text, re.M)
-    assert re.search(r"^- Clause 8 - Fruit: General \(0\.\d\d\)\n    Reason: nothing in the "
-                     r"knowledge base is close to it \(closest passage 0\.\d\d similar\)\.$",
-                     text, re.M)
-    assert "Below 0.60 a clause is General" in " ".join(text.split())
-    assert "Votes" not in text and "Reason" not in text.split("Clause 8")[0]
 
 
 # ---------- Settings ----------
