@@ -103,11 +103,30 @@ class Priority(BaseModel):
     reason: str = Field(description="One plain sentence: why a reviewer should look first")
 
 
+TEAM_VALUES = ("legal", "manufacturing", "service", "sustainability")
+
+
+class PartAdvice(BaseModel):
+    part_id: str = Field(description="The part id from the list, e.g. P7")
+    use: Literal["knowledge_base", "draft_contract"] = Field(
+        description="Which wording the final contract should take for this part")
+    section: Literal["legal", "manufacturing", "service", "sustainability"] = Field(
+        description="The team whose part of the final contract this belongs to")
+    reason: str = Field(description="One plain sentence explaining the suggestion")
+
+    @field_validator("use", "section", mode="before")
+    @classmethod
+    def _normalise(cls, v):
+        return v.strip().lower().replace(" ", "_") if isinstance(v, str) else v
+
+
 class Overview(BaseModel):
     executive_summary: str = Field(description="One short paragraph for a manager who is not a "
                                                "lawyer or engineer")
     teams: list[TeamSummary]
     priorities: list[Priority] = Field(description="At most 10 clauses, most important first")
+    advice: list[PartAdvice] = Field(default_factory=list, description=(
+        "One entry for EVERY part id (P1, P2, ...) in the list"))
 
 
 OVERVIEW_SYSTEM = """You write the overview of a contract review report for Vestas. You get the \
@@ -123,16 +142,31 @@ deviates, what is not covered, what is consistent.
 teams: one entry for every team that has clauses.
 priorities: the clauses a reviewer should look at first (deviations with real impact such as \
 response times, liability, deadlines; then clauses that could not be checked), each with a \
-one-sentence reason. Refer to clauses only by their id (C1, C2, ...)."""
+one-sentence reason. Refer to clauses only by their id (C1, C2, ...).
+advice: when the results list part ids (P1, P2, ...), give one entry for EVERY part:
+- use "knowledge_base" when the draft deviates from the knowledge base in a way that weakens \
+a protection, deadline, limit or obligation the knowledge base sets, or leaves one out;
+- use "draft_contract" when the draft is consistent with the knowledge base, is more specific \
+or stricter without contradicting it, or the knowledge base does not cover the point (there is \
+nothing to take from it); also for signature blocks and drafting notes;
+- section: the team the part is filed under; for a part on the "no close match" sheet, choose \
+the team whose subject it is, normally one of its closest teams;
+- reason: one plain sentence based only on the results.
+These are suggestions; a reviewer decides."""
 
 
-def _overview_prompt(groups: list[ClauseGroup]) -> str:
+def _overview_prompt(groups: list[ClauseGroup], parts: dict[str, tuple] | None = None) -> str:
+    """parts: chunk id -> (part id, context such as "sheet: Service; best match 0.82")."""
     lines = ["CLAUSE RESULTS"]
     for g in groups:
         lines += ["", f"{g.id} | team: {g.team.value} | {g.name} | overall: "
                       f"{STATUS_TEXT[g.status]}"]
-        for _, a in g.parts:
-            lines.append(f"- {STATUS_TEXT[a.status]}: {a.summary}")
+        for m, a in g.parts:
+            label = ""
+            if parts and m.draft.metadata.chunk_id in parts:
+                pid, context = parts[m.draft.metadata.chunk_id]
+                label = f"{pid} [{context}; draft: \"{_excerpt(m.draft.text, 160)}\"] "
+            lines.append(f"- {label}{STATUS_TEXT[a.status]}: {a.summary}")
             lines += [f"  difference - {d.topic}: draft \"{d.draft_says}\"; knowledge base "
                       f"\"{d.knowledge_base_says}\"" for d in a.differences]
     return "\n".join(lines)
@@ -143,13 +177,21 @@ class OverviewResult:
     overview: Overview | None
     problem: str | None = None                # why there is no overview
     notes: list[str] = field(default_factory=list)
+    advice: dict[str, PartAdvice] = field(default_factory=dict)   # chunk id -> suggestion
 
 
-def write_overview(comparer, groups: list[ClauseGroup]) -> OverviewResult:
-    """One model call; the answer is checked before it is used."""
+OVERVIEW_MAX_TOKENS = 16000      # the last call answers for every part: allow a longer answer
+
+
+def write_overview(comparer, groups: list[ClauseGroup],
+                   parts: dict[str, tuple] | None = None) -> OverviewResult:
+    """The last model call: overview, and - with parts - a suggestion for every part.
+    The answer is checked before it is used."""
     if not groups:
         return OverviewResult(None, "there were no clause results to summarise")
-    parsed, problem = comparer.ask(OVERVIEW_SYSTEM, _overview_prompt(groups), Overview)
+    limit = max(OVERVIEW_MAX_TOKENS, comparer.config.max_tokens) if parts else None
+    parsed, problem = comparer.ask(OVERVIEW_SYSTEM, _overview_prompt(groups, parts), Overview,
+                                   max_tokens=limit)
     if parsed is None:
         return OverviewResult(None, problem)
     known = {g.id for g in groups}
@@ -167,7 +209,19 @@ def write_overview(comparer, groups: list[ClauseGroup]) -> OverviewResult:
     teams_present = {g.team.value for g in groups}
     team_entries = [t for t in parsed.teams if t.team in teams_present]
     overview = parsed.model_copy(update={"priorities": priorities, "teams": team_entries})
-    return OverviewResult(overview, None, notes)
+    advice: dict[str, PartAdvice] = {}
+    if parts:
+        by_id = {pid: cid for cid, (pid, _) in parts.items()}
+        for a in parsed.advice:
+            pid = a.part_id.strip().upper()
+            if pid not in by_id:
+                notes.append(f"suggestion for unknown part '{a.part_id}' removed")
+            elif by_id[pid] not in advice:
+                advice[by_id[pid]] = a.model_copy(update={"part_id": pid})
+        missing = len(parts) - len(advice)
+        if missing:
+            notes.append(f"no suggestion for {missing} of {len(parts)} part(s)")
+    return OverviewResult(overview, None, notes, advice)
 
 
 # ---------- Layout ----------

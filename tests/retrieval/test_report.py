@@ -81,11 +81,14 @@ def groups():
 
 
 class FakeComparer:
+    config = SimpleNamespace(max_tokens=8000)
+
     def __init__(self, parsed=None, problem=None):
         self.parsed, self.problem, self.seen = parsed, problem, []
 
-    def ask(self, system, content, output_format):
+    def ask(self, system, content, output_format, max_tokens=None):
         self.seen.append((system, content, output_format))
+        self.max_tokens = max_tokens
         return self.parsed, self.problem
 
 
@@ -168,6 +171,38 @@ def test_failed_overview_reports_why():
 def test_no_clauses_means_no_call():
     comparer = FakeComparer(overview())
     assert write_overview(comparer, []).overview is None and comparer.seen == []
+
+
+# ---------- Suggestions for every part (the last call) ----------
+
+def parts():
+    ms = [m for _, ms in TEAMS for m in ms]
+    return {m.draft.metadata.chunk_id: (f"P{i}", "sheet: Legal; best match 0.90")
+            for i, m in enumerate(ms, start=1)}
+
+
+def test_last_call_labels_every_part_and_allows_a_longer_answer():
+    from contract_review.retrieval.report import PartAdvice
+    advice = [PartAdvice(part_id="p1", use="Draft contract", section="Legal", reason="Same."),
+              PartAdvice(part_id="P2", use="knowledge_base", section="service", reason="1 h."),
+              PartAdvice(part_id="P2", use="draft_contract", section="service", reason="dup"),
+              PartAdvice(part_id="P99", use="draft_contract", section="legal", reason="?")]
+    comparer = FakeComparer(overview(advice=advice))
+    result = write_overview(comparer, groups(), parts())
+    (_, content, _), = comparer.seen
+    assert "- P1 [sheet: Legal; best match 0.90; draft: \"Liability is capped" in content
+    assert comparer.max_tokens == 16000
+    by_part = {a.part_id: (a.use, a.section) for a in result.advice.values()}
+    assert by_part == {"P1": ("draft_contract", "legal"), "P2": ("knowledge_base", "service")}
+    assert "suggestion for unknown part 'P99' removed" in result.notes
+    assert "no suggestion for 2 of 4 part(s)" in result.notes
+
+
+def test_without_parts_the_call_is_unchanged():
+    comparer = FakeComparer(overview())
+    result = write_overview(comparer, groups())
+    assert comparer.max_tokens is None and result.advice == {}
+    assert " P1 [" not in comparer.seen[0][1]
 
 
 # ---------- The report ----------
