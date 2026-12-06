@@ -191,7 +191,9 @@ def write_overview(comparer, groups: list[ClauseGroup],
         return OverviewResult(None, "there were no clause results to summarise")
     limit = max(OVERVIEW_MAX_TOKENS, comparer.config.max_tokens) if parts else None
     parsed, problem = comparer.ask(OVERVIEW_SYSTEM, _overview_prompt(groups, parts), Overview,
-                                   max_tokens=limit)
+                                   max_tokens=limit, purpose="overview and suggestions",
+                                   item=f"all clauses ({len(groups)} clauses, "
+                                        f"{len(parts or {})} parts)")
     if parsed is None:
         return OverviewResult(None, problem)
     known = {g.id for g in groups}

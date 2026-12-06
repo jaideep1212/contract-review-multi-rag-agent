@@ -32,16 +32,18 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-__all__ = ["Assessment", "ClauseComparer", "CompareError", "LLMConfig", "STATUS_TEXT",
-           "api_name", "provider_for"]
+__all__ = ["Assessment", "CallRecord", "ClauseComparer", "CompareError", "LLMConfig",
+           "STATUS_TEXT", "api_name", "provider_for", "write_usage_csv"]
 
 ENV_NAMES = {"model": "LLM_MODEL", "max_tokens": "LLM_MAX_TOKENS", "workers": "LLM_WORKERS",
              "reasoning_effort": "LLM_REASONING_EFFORT", "compare_model": "LLM_COMPARE_MODEL"}
@@ -130,6 +132,55 @@ class LLMConfig:
 
 class CompareError(RuntimeError):
     """The comparison step cannot start (no API key, SDK missing)."""
+
+
+# ---------- Token usage per call ----------
+
+@dataclass(frozen=True)
+class CallRecord:
+    started: datetime
+    seconds: float
+    model: str
+    purpose: str                 # "clause comparison", "overview and suggestions"
+    item: str                    # which clause part, or "all clauses"
+    status: str                  # "ok" or why the call failed
+    input_tokens: int
+    cached_input_tokens: int     # part of input_tokens served from the provider's cache
+    output_tokens: int
+    reasoning_tokens: int        # part of output_tokens used for reasoning (OpenAI reports it)
+    cost_usd: float | None       # estimate from list prices; None for an unpriced model
+
+
+USAGE_COLUMNS = ["call", "started", "seconds", "model", "purpose", "item", "status",
+                 "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens",
+                 "total_tokens", "estimated_cost_usd"]
+
+
+def write_usage_csv(records: Iterable[CallRecord], path: str | Path) -> Path:
+    """One row per API call in the order they started, then a TOTAL row. UTF-8 with BOM, so
+    Excel opens it with the right characters."""
+    import csv
+    rows = sorted(records, key=lambda r: r.started)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(USAGE_COLUMNS)
+        for i, r in enumerate(rows, start=1):
+            w.writerow([i, r.started.isoformat(timespec="seconds"), f"{r.seconds:.2f}",
+                        r.model, r.purpose, r.item, r.status, r.input_tokens,
+                        r.cached_input_tokens, r.output_tokens, r.reasoning_tokens,
+                        r.input_tokens + r.output_tokens,
+                        "" if r.cost_usd is None else f"{r.cost_usd:.6f}"])
+        costs = [r.cost_usd for r in rows]
+        w.writerow(["TOTAL", "", f"{sum(r.seconds for r in rows):.2f}", "", "",
+                    f"{len(rows)} call(s)", f"{sum(r.status == 'ok' for r in rows)} ok",
+                    sum(r.input_tokens for r in rows),
+                    sum(r.cached_input_tokens for r in rows),
+                    sum(r.output_tokens for r in rows), sum(r.reasoning_tokens for r in rows),
+                    sum(r.input_tokens + r.output_tokens for r in rows),
+                    "" if None in costs else f"{sum(costs):.6f}"])
+    return path
 
 
 # ---------- What the model must return (sent as a JSON schema) ----------
@@ -275,6 +326,7 @@ class ClauseComparer:
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
+        self.call_log: list[CallRecord] = []            # one record per API call
 
     @staticmethod
     def _connect(provider: str):
@@ -317,30 +369,36 @@ class ClauseComparer:
             return None
         return (self.input_tokens * price[0] + self.output_tokens * price[1]) / 1_000_000
 
-    def ask(self, system: str, content: str, output_format, *, max_tokens: int | None = None):
+    def ask(self, system: str, content: str, output_format, *, max_tokens: int | None = None,
+            purpose: str = "", item: str = ""):
         """One structured call to the model: (parsed answer, None) or (None, why it failed).
-        Shared by the clause comparison and the final report (report.py)."""
+        Shared by the clause comparison and the final report (report.py). Every call is
+        recorded in call_log (purpose and item say what it was for)."""
         limit = max_tokens or self.config.max_tokens
-        if self.provider == "openai":
-            return self._ask_openai(system, content, output_format, limit)
+        started, t0 = datetime.now(), time.perf_counter()
+        call = self._call_openai if self.provider == "openai" else self._call_anthropic
+        parsed, problem, response = call(system, content, output_format, limit)
+        self._record(response, started, time.perf_counter() - t0, purpose, item, problem)
+        return parsed, problem
+
+    def _call_anthropic(self, system: str, content: str, output_format, limit: int):
         try:
             response = self._client.messages.parse(
                 model=self.config.model, max_tokens=limit, system=system,
                 messages=[{"role": "user", "content": content}], output_format=output_format)
         except Exception as exc:                        # network, rate limit, bad key ...
-            return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})"
-        self._count(response)
+            return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})", None
         stop = getattr(response, "stop_reason", None)
         if stop == "refusal":
-            return None, "the model declined to answer"
+            return None, "the model declined to answer", response
         if stop == "max_tokens":
-            return None, "the answer was cut off: raise LLM_MAX_TOKENS"
+            return None, "the answer was cut off: raise LLM_MAX_TOKENS", response
         parsed = getattr(response, "parsed_output", None)
         if parsed is None:
-            return None, "the answer did not have the expected structure"
-        return parsed, None
+            return None, "the answer did not have the expected structure", response
+        return parsed, None, response
 
-    def _ask_openai(self, system: str, content: str, output_format, limit: int):
+    def _call_openai(self, system: str, content: str, output_format, limit: int):
         kwargs = {"model": self.config.model, "instructions": system,
                   "input": [{"role": "user", "content": content}],
                   "text_format": output_format, "max_output_tokens": limit,
@@ -350,25 +408,30 @@ class ClauseComparer:
         try:
             response = self._client.responses.parse(**kwargs)
         except Exception as exc:                        # network, rate limit, bad key ...
-            return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})"
-        self._count(response)
+            return None, f"the API call failed ({type(exc).__name__}: {str(exc)[:150]})", None
         if getattr(response, "status", None) == "incomplete":
             reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
             if reason == "max_output_tokens":
-                return None, "the answer was cut off: raise LLM_MAX_TOKENS"
-            return None, f"the answer was incomplete ({reason or 'no reason given'})"
-        for item in getattr(response, "output", None) or []:
-            for part in getattr(item, "content", None) or []:
+                return None, "the answer was cut off: raise LLM_MAX_TOKENS", response
+            return None, f"the answer was incomplete ({reason or 'no reason given'})", response
+        for out in getattr(response, "output", None) or []:
+            for part in getattr(out, "content", None) or []:
                 if getattr(part, "type", None) == "refusal":
-                    return None, "the model declined to answer"
+                    return None, "the model declined to answer", response
         parsed = getattr(response, "output_parsed", None)
         if parsed is None:
-            return None, "the answer did not have the expected structure"
-        return parsed, None
+            return None, "the answer did not have the expected structure", response
+        return parsed, None, response
 
     # --- internals
     def _ask(self, match) -> Assessment:
-        answer, problem = self.ask(SYSTEM, _prompt(match), ClaudeAnswer)
+        m = match.draft.metadata
+        kind = "table row" if m.element_type.value == "table_row" else "text"
+        title = m.heading_path[-1] if m.heading_path else "untitled"
+        start = " ".join(match.draft.text.split())[:80]
+        answer, problem = self.ask(SYSTEM, _prompt(match), ClaudeAnswer,
+                                   purpose="clause comparison",
+                                   item=f"{title} ({kind}): {start}")
         if answer is None:
             return self._unavailable(problem)
         return check(answer, match, self.config.model)
@@ -376,10 +439,29 @@ class ClauseComparer:
     def _unavailable(self, reason: str) -> Assessment:
         return Assessment("unavailable", reason, model=self.config.model)
 
-    def _count(self, response) -> None:
-        usage = getattr(response, "usage", None)
+    def _record(self, response, started: datetime, seconds: float, purpose: str, item: str,
+                problem: str | None) -> None:
+        usage = getattr(response, "usage", None) if response is not None else None
+
+        def num(obj, *names):
+            for n in names:
+                v = getattr(obj, n, None) if obj is not None else None
+                if isinstance(v, int):
+                    return v
+            return 0
+        inp, out = num(usage, "input_tokens"), num(usage, "output_tokens")
+        cached = num(getattr(usage, "input_tokens_details", None), "cached_tokens") or \
+            num(usage, "cache_read_input_tokens")
+        reasoning = num(getattr(usage, "output_tokens_details", None), "reasoning_tokens")
+        price = PRICES.get(self.config.model)
+        cost = (inp * price[0] + out * price[1]) / 1_000_000 if price else None
         with self._lock:
-            self.calls += 1
-            if usage is not None:
-                self.input_tokens += getattr(usage, "input_tokens", 0) or 0
-                self.output_tokens += getattr(usage, "output_tokens", 0) or 0
+            if response is not None:
+                self.calls += 1
+                self.input_tokens += inp
+                self.output_tokens += out
+            self.call_log.append(CallRecord(
+                started=started, seconds=seconds, model=self.config.model, purpose=purpose,
+                item=item, status="ok" if problem is None else problem, input_tokens=inp,
+                cached_input_tokens=cached, output_tokens=out, reasoning_tokens=reasoning,
+                cost_usd=cost))

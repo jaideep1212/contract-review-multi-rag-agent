@@ -346,11 +346,12 @@ def to_json(review, *, bands: Bands | None = None, only: Section | None = None,
 
 def output_paths(draft: Path, out_dir: Path, now: datetime | None = None) -> dict[str, Path]:
     """Matching names with one time stamp: _retrieval_<t>.txt, _report_<t>.txt,
-    _report_<t>.xlsx, _review_<t>.json"""
+    _report_<t>.xlsx, _llm_usage_<t>.csv, _review_<t>.json"""
     stamp = f"{(now or datetime.now()):%Y%m%d-%H%M%S}"
     return {"retrieval": out_dir / f"{draft.stem}_retrieval_{stamp}.txt",
             "report": out_dir / f"{draft.stem}_report_{stamp}.txt",
             "excel": out_dir / f"{draft.stem}_report_{stamp}.xlsx",
+            "usage": out_dir / f"{draft.stem}_llm_usage_{stamp}.csv",
             "json": out_dir / f"{draft.stem}_review_{stamp}.json"}
 
 
@@ -442,6 +443,10 @@ def main(argv: list[str] | None = None) -> int:
         result = agent.write(review, teams, retrieval_file=paths["retrieval"].name)
         assessments, usage, advice = result.assessments, result.usage, result.advice
         paths["report"].write_text(result.text, encoding="utf-8")
+        from contract_review.retrieval.compare import write_usage_csv
+        comparers = [comparer] if overview_comparer is comparer \
+            else [comparer, overview_comparer]
+        write_usage_csv([r for c in comparers for r in c.call_log], paths["usage"])
     agent.write_excel(review, paths["excel"], assessments=assessments, advice=advice)
     if args.json:
         paths["json"].write_text(to_json(review, bands=bands, only=only,
@@ -457,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     if comparer is not None:
         print(f"Final report:      {paths['report'].resolve()}")
         print(f"AI usage:          {usage}")
+        print(f"Usage per call:    {paths['usage'].resolve()}")
     if args.json:
         print(f"JSON:              {paths['json'].resolve()}")
     return 0

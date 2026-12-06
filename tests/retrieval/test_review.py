@@ -281,6 +281,7 @@ def test_output_names_match_and_share_a_time_stamp(tmp_path):
         "retrieval": "contract_draft_retrieval_20261130-142145.txt",
         "report": "contract_draft_report_20261130-142145.txt",
         "excel": "contract_draft_report_20261130-142145.xlsx",
+        "usage": "contract_draft_llm_usage_20261130-142145.csv",
         "json": "contract_draft_review_20261130-142145.json"}
 
 
@@ -381,19 +382,28 @@ def _fake_comparer(monkeypatch, overview_ok=True):
         def __init__(self, config):
             self.config = config
             self.calls = self.input_tokens = self.output_tokens = 0
+            self.call_log = []
+
+        def _log(self, purpose, item, inp, out):
+            from datetime import datetime
+            self.call_log.append(compare_module.CallRecord(
+                datetime.now(), 0.5, self.config.model, purpose, item, "ok", inp, 0, out, 0,
+                (inp * 8 + out * 40) / 1e6))
 
         def assess_all(self, matches):
             calls["clauses"] += len(matches)
             calls.setdefault("clause_model", self.config.model)
             out = {}
             for m in matches:
+                self._log("clause comparison", m.draft.text[:40], 1250, 250)
                 status = "not_covered" if not m.hits or "PVC" in m.draft.text else "consistent"
                 out[m.draft.metadata.chunk_id] = compare_module.Assessment(
                     status, f"{status} summary", model=self.config.model)
             self.calls, self.input_tokens, self.output_tokens = len(matches), 5000, 1000
             return out
 
-        def ask(self, system, content, output_format, max_tokens=None):
+        def ask(self, system, content, output_format, max_tokens=None, **kw):
+            self._log(kw.get("purpose", ""), kw.get("item", ""), 3000, 800)
             calls["overview"] += 1
             calls["prompt"] = content
             calls.setdefault("overview_model", self.config.model)
@@ -620,3 +630,24 @@ def test_last_call_fills_the_ai_suggestion_columns(cli, tmp_path, monkeypatch):
     pvc = next(r for r in rows if "PVC" in r["Draft text"])
     assert (pvc["AI suggests: section"], pvc["AI suggests: use"]) == ("Sustainability",
                                                                       "Knowledge base")
+
+
+def test_llm_writes_a_csv_of_every_call(cli, tmp_path, monkeypatch, capsys):
+    import csv
+    _fake_comparer(monkeypatch)
+    _, out_dir = run_cli(cli, tmp_path, "--llm")
+    (usage,) = out_dir.glob("contract_draft_llm_usage_*.csv")
+    rows = list(csv.DictReader(usage.open(encoding="utf-8-sig")))
+    assert [r["purpose"] for r in rows[:-1]] == ["clause comparison"] * 4 + [
+        "overview and suggestions"]
+    assert [r["call"] for r in rows] == ["1", "2", "3", "4", "5", "TOTAL"]
+    total = rows[-1]
+    assert (total["input_tokens"], total["output_tokens"], total["total_tokens"]) == (
+        "8000", "1800", "9800")
+    assert total["item"] == "5 call(s)" and total["status"] == "5 ok"
+    assert f"Usage per call:    {usage.resolve()}" in capsys.readouterr().out
+
+
+def test_no_usage_csv_without_llm(cli, tmp_path):
+    _, out_dir = run_cli(cli, tmp_path)
+    assert not list(out_dir.glob("*_llm_usage_*"))

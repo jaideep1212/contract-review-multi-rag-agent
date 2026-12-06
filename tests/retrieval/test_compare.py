@@ -299,6 +299,33 @@ def test_a_call_can_allow_a_longer_answer():
     assert [r["max_output_tokens"] for r in client.requests] == [16000, 8000]
 
 
+def test_every_call_is_recorded_with_its_tokens(tmp_path):
+    import csv
+
+    from contract_review.retrieval.compare import write_usage_csv
+    reply = openai_reply(answer(), tokens=(1500, 400))
+    reply.usage.input_tokens_details = SimpleNamespace(cached_tokens=1024)
+    reply.usage.output_tokens_details = SimpleNamespace(reasoning_tokens=300)
+    c, client = gpt(reply)
+    c.assess(MATCH)
+    client.response = TimeoutError("slow")
+    c.ask("sys", "x", ClaudeAnswer, purpose="overview and suggestions", item="all clauses")
+    ok, failed = c.call_log
+    assert (ok.purpose, ok.status, ok.input_tokens, ok.cached_input_tokens, ok.output_tokens,
+            ok.reasoning_tokens) == ("clause comparison", "ok", 1500, 1024, 400, 300)
+    assert ok.item.startswith("4.2 Service Levels (text): The Supplier shall respond")
+    assert ok.cost_usd == pytest.approx((1500 * 8 + 400 * 40) / 1e6)
+    assert failed.status.startswith("the API call failed (TimeoutError")
+    assert (failed.input_tokens, failed.output_tokens) == (0, 0)
+    assert c.calls == 1                                   # a call that never reached the API
+
+    path = write_usage_csv(c.call_log, tmp_path / "usage.csv")
+    rows = list(csv.DictReader(path.open(encoding="utf-8-sig")))
+    assert [r["call"] for r in rows] == ["1", "2", "TOTAL"]
+    assert rows[0]["total_tokens"] == "1900" and rows[0]["model"] == "gpt-6.2-astra"
+    assert rows[-1]["status"] == "1 ok" and rows[-1]["input_tokens"] == "1500"
+
+
 def test_overview_call_goes_through_openai_too():
     from contract_review.retrieval.report import Overview
     ov = Overview(executive_summary="ok", teams=[], priorities=[])

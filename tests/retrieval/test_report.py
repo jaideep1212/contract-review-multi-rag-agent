@@ -86,7 +86,7 @@ class FakeComparer:
     def __init__(self, parsed=None, problem=None):
         self.parsed, self.problem, self.seen = parsed, problem, []
 
-    def ask(self, system, content, output_format, max_tokens=None):
+    def ask(self, system, content, output_format, max_tokens=None, **kw):
         self.seen.append((system, content, output_format))
         self.max_tokens = max_tokens
         return self.parsed, self.problem
