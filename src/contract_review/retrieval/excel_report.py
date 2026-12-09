@@ -9,12 +9,14 @@ with the same layout - also one a reviewer has edited on a web page - converts t
                       document's choices), input_text (yellow, free text), output_text and
                       output_number (green, filled in by the report agent later)
   "hidden": true      a technical column kept but hidden (ids the agent reads back)
+  type "json"         a value written as JSON text (the table layout of a part)
 
 Instructions cells are red while they are empty and the row's similarity score is below
 settings.instructions_required_below - the report agent refuses to write the contract then.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -136,6 +138,8 @@ def _cell_value(row: dict, col: dict, labels: dict):
         return round(value, 2)
     if kind == "label" and value is None:
         return "-"
+    if kind == "json":                      # a layout the report agent reads back
+        return json.dumps(value, ensure_ascii=False) if value else None
     if isinstance(value, str):
         return _clip(value)
     return value
