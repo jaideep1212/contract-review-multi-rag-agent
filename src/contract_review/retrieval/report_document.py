@@ -8,8 +8,7 @@ The JSON document is the report. Everything else is a view of it:
       "schema": "contract-review/report-1",
       "draft":    file, ids, created
       "settings": the close-match limit, the General limit, the score bands
-      "choices":  the values a reviewer can pick (use: knowledge_base / draft_contract,
-                  section: legal / manufacturing / service / sustainability) with labels
+      "choices":  values a reviewer can pick from lists (none at the moment)
       "ai":       null, or the models and token usage (--llm)
       "summary":  null, or the AI's executive summary, team summaries and priorities (--llm)
       "sheets":   the five sheets, each with
@@ -19,8 +18,15 @@ The JSON document is the report. Everything else is a view of it:
       "run":      what the agents did, timings, parsing warnings
     }
 
-Every row has a "reviewer" object - {"use": null, "section": null, "notes": ""} - which is
-what the reviewer fills in, in Excel or on a web page. Only those fields are meant to change.
+Every sheet has the same columns: Clause, Draft text, Closest knowledge-base passage,
+Similarity score, Instructions, Generated text, Confidence score (and hidden Id, Headings, Part).
+
+Every row has
+  "reviewer":  {"instructions": ""} - filled in by the reviewer. Required where the similarity
+               score is below "instructions_required_below" (0.80); left empty, the draft text
+               is kept.
+  "generated": {"text", "confidence", "reason"} - filled in by the report agent when it writes
+               the final contract (final_contract.py).
 """
 from __future__ import annotations
 
@@ -187,49 +193,27 @@ def part_ids(review) -> dict[str, str]:
 
 # ---------- The document ----------
 
-TEAM_COLUMNS = [
-    ("id", "Id", "text", 6), ("clause", "Clause", "text", 28), ("part_label", "Part", "text", 10),
-    ("draft_text", "Draft text", "text", 60),
-    ("filed_under.confidence", "Section confidence", "number", 11),
-    ("matches.0.text", "Closest knowledge-base passage", "text", 60),
-    ("matches.0.source.label", "Source", "text", 32),
-    ("matches.0.score", "Similarity score", "score", 11),
-    ("matches.0.band_label", "Match", "text", 16)]
-NO_MATCH_COLUMNS = [
-    ("id", "Id", "text", 6), ("clause", "Clause", "text", 28), ("part_label", "Part", "text", 10),
-    ("draft_text", "Draft text", "text", 60), ("filed_under.label", "Filed under", "text", 22),
-    ("why_here", "Why it is here", "text", 34),
-    ("matches.0.section_label", "Best section", "text", 15),
-    ("matches.0.score", "Best score", "score", 10),
-    ("matches.0.text", "Best passage", "text", 50),
-    ("matches.0.source.label", "Best source", "text", 30),
-    ("matches.1.section_label", "2nd section", "text", 15),
-    ("matches.1.score", "2nd score", "score", 10),
-    ("matches.1.text", "2nd passage", "text", 50),
-    ("matches.1.source.label", "2nd source", "text", 30)]
-AI_COLUMNS = [("ai.verdict_label", "AI verdict", "text", 14),
-              ("ai.explanation", "AI explanation", "text", 50)]
+SHEET_COLUMNS = [
+    {"key": "clause", "label": "Clause", "type": "text", "width": 28},
+    {"key": "draft_text", "label": "Draft text", "type": "text", "width": 60},
+    {"key": "matches.0.text", "label": "Closest knowledge-base passage", "type": "text",
+     "width": 60},
+    {"key": "matches.0.score", "label": "Similarity score", "type": "score", "width": 11},
+    {"key": "reviewer.instructions", "label": "Instructions", "type": "input_text",
+     "width": 45},
+    {"key": "generated.text", "label": "Generated text", "type": "output_text", "width": 60},
+    {"key": "generated.confidence", "label": "Confidence score", "type": "output_number",
+     "width": 12},
+    # technical columns, hidden in Excel: they let the report agent read the sheet back
+    {"key": "id", "label": "Id", "type": "text", "width": 6, "hidden": True},
+    {"key": "headings_text", "label": "Headings", "type": "text", "width": 30,
+     "hidden": True},
+    {"key": "part", "label": "Part", "type": "text", "width": 10, "hidden": True},
+]
 
 
-def _columns(base, *, ai: bool, advice: bool, no_match: bool) -> list[dict]:
-    cols = list(base) + (AI_COLUMNS if ai else [])
-    if advice:
-        cols += ([("ai_suggestion.section", "AI suggests: section", "label", 15)]
-                 if no_match else [])
-        cols += [("ai_suggestion.use", "AI suggests: use", "label", 15),
-                 ("ai_suggestion.reason", "AI reason", "text", 40)]
-    out = [{"key": k, "label": label, "type": t, "width": w} for k, label, t, w in cols]
-    for c in out:
-        if c["type"] == "label":
-            c["choices"] = "section" if c["key"].endswith("section") else "use"
-    if no_match:
-        out.append({"key": "reviewer.section", "label": "Section in final contract",
-                    "type": "input_choice", "choices": "section", "width": 18})
-    out += [{"key": "reviewer.use", "label": "Final contract should use",
-             "type": "input_choice", "choices": "use", "width": 18},
-            {"key": "reviewer.notes", "label": "Reviewer notes", "type": "input_text",
-             "width": 45}]
-    return out
+def _columns() -> list[dict]:
+    return [dict(c) for c in SHEET_COLUMNS]
 
 
 def _match(hit, bands: Bands, rank: int) -> dict:
@@ -277,10 +261,13 @@ def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
                            "reason": decision.reason if decision is not None and
                            filed == Section.GENERAL else None},
            "why_here": None,
+           "headings": list(meta.heading_path),
+           "headings_text": " > ".join(meta.heading_path),
            "matches": [_match(h, bands, i) for i, h in enumerate(hits, start=1)],
            "ai": _ai((assessments or {}).get(meta.chunk_id)),
            "ai_suggestion": None,
-           "reviewer": {"use": None, "section": None, "notes": ""}}
+           "reviewer": {"instructions": ""},
+           "generated": {"text": None, "confidence": None, "reason": None}}
     if no_match:
         if filed == Section.GENERAL:
             reason = decision.reason if decision is not None else "no team was certain"
@@ -297,6 +284,7 @@ def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
 
 
 def build_report(review, *, bands: Bands | None = None, general_below: float = 0.60,
+                 instructions_below: float = 0.80,
                  only: Section | None = None, assessments: dict | None = None,
                  advice: dict | None = None, summary: dict | None = None,
                  ai_info: dict | None = None,
@@ -307,7 +295,6 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
     ids = part_ids(review)
     where_to = placement(review, bands.close)
     decisions = {cid: d for d in getattr(review, "sections", []) for cid in d.chunk_ids}
-    ai, adv = assessments is not None, advice is not None
     sheets = []
     for s in TEAM_SECTIONS:
         rows = [_row(m, ids[m.draft.metadata.chunk_id], decisions.get(m.draft.metadata.chunk_id),
@@ -318,7 +305,7 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
         sheets.append({"id": s.value, "name": _team(s), "kind": "team",
                        "title": f"{TEAM_NAMES[s]} - draft parts and their closest "
                                 f"{TEAM_NAMES[s]} passage",
-                       "columns": _columns(TEAM_COLUMNS, ai=ai, advice=adv, no_match=False),
+                       "columns": _columns(),
                        "rows": rows})
     rows = []
     for m in review.matches:
@@ -331,7 +318,7 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
     sheets.append({"id": "no_close_match", "name": NO_MATCH_SHEET, "kind": "no_close_match",
                    "title": f"Draft parts with no close match (best similarity below "
                             f"{bands.close:.2f}) or no certain team",
-                   "columns": _columns(NO_MATCH_COLUMNS, ai=ai, advice=adv, no_match=True),
+                   "columns": _columns(),
                    "rows": rows})
 
     return {
@@ -339,11 +326,10 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
         "draft": {"file": review.source_file, "doc_id": review.doc_id, "run_id": review.run_id,
                   "created": (created or datetime.now()).isoformat(timespec="seconds")},
         "settings": {"close_match_limit": bands.close, "general_below": general_below,
+                     "instructions_required_below": instructions_below,
                      "score_bands": {"very_close": bands.strong, "close": bands.close,
                                      "partial": bands.weak}},
-        "choices": {"use": [{"value": k, "label": v} for k, v in USE_CHOICES.items()],
-                    "section": [{"value": s.value, "label": _team(s)}
-                                for s in TEAM_SECTIONS]},
+        "choices": {},
         "ai": ai_info,
         "summary": summary,
         "sheets": sheets,
