@@ -13,19 +13,20 @@ dependencies = [                       # needed by everything (common)
     "pydantic>=2",
     "python-dotenv>=1",                # reads .env
     "pyyaml>=6",                       # knowledge-base manifests
-    "openpyxl>=3.1",
-    "python-docx>=1.1",
+    "openpyxl>=3.1",                   # the Excel workbook of a review
+    "python-docx>=1.1",                # the final contract (Word)
 ]
 
 [project.optional-dependencies]       # installed only when asked for
 # The five pieces. Install all of them with:  pip install -e ".[all,dev]"
-ingestion = ["unstructured[all-docs]>=0.27,<0.28"]   # parse: every format, hi_res, OCR
+ingestion = ["unstructured[all-docs]>=0.27,<0.28",  # parse: every format, hi_res, OCR
+             "pdfplumber>=0.11"]                 # PDF table cells from the text layer
 hf        = ["sentence-transformers>=5"]             # embed: bge-small, run locally
 qdrant    = ["qdrant-client>=1.15"]                  # vector_store: Qdrant local mode
 all       = ["contract-review[ingestion,hf,qdrant]"]
 claude    = ["anthropic>=2"]                         # optional: review --llm (Claude API)
-langchain = ["langchain-core"]                       # optional: Chunk.to_langchain_document()
 gpt       = ["openai>=2"]                            # optional: review --llm (OpenAI API)
+langchain = ["langchain-core"]                       # optional: Chunk.to_langchain_document()
 
 # Later / alternatives - not used by the current code.
 retrieval = ["fastapi", "uvicorn"]
