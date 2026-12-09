@@ -14,6 +14,7 @@ dependencies = [                       # needed by everything (common)
     "python-dotenv>=1",                # reads .env
     "pyyaml>=6",                       # knowledge-base manifests
     "openpyxl>=3.1",
+    "python-docx>=1.1",
 ]
 
 [project.optional-dependencies]       # installed only when asked for
