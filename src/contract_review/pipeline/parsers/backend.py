@@ -61,6 +61,7 @@ class PartitionConfig:
     include_slide_notes: bool = True             # PowerPoint speaker notes (off by default!)
     process_attachments: bool = True             # e-mail attachments parsed too
     find_subtable: bool = True                   # Excel: several tables on one sheet
+    text_layer_tables: bool = True               # PDF: table cells from the text layer
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class RawElement:
     page: int | None = None
     depth: int | None = None          # heading depth unstructured guessed (0 = top)
     table_html: str | None = None     # Table elements: the grid as HTML (rowspan/colspan)
+    table_rows: list | None = None    # PDF tables: the cells read from the text layer
     bbox: tuple[float, float, float, float] | None = None   # x0, top, x1, bottom
     page_height: float | None = None  # same units as bbox (to find header/footer bands)
     sheet: str | None = None          # Excel sheet name
@@ -123,7 +125,11 @@ def partition_file(path: str | Path, config: PartitionConfig | None = None, *,
         elements = partition(**kwargs)
     except Exception as exc:                            # turn library errors into advice
         raise PartitionError(_explain(exc, path)) from exc
-    return [_to_raw(e) for e in elements]
+    raw = [_to_raw(e) for e in elements]
+    if cfg.text_layer_tables and path.suffix.lower() == ".pdf":
+        from .pdf_tables import attach_text_layer_tables
+        raw = attach_text_layer_tables(path, raw)         # exact cells where the PDF has them
+    return raw
 
 
 # ---------- Checks and error messages ----------
