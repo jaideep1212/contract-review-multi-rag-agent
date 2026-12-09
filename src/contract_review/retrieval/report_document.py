@@ -209,7 +209,25 @@ SHEET_COLUMNS = [
     {"key": "headings_text", "label": "Headings", "type": "text", "width": 30,
      "hidden": True},
     {"key": "part", "label": "Part", "type": "text", "width": 10, "hidden": True},
+    {"key": "layout", "label": "Layout", "type": "json", "width": 30, "hidden": True},
+    {"key": "matches.0.layout", "label": "Passage layout", "type": "json", "width": 30,
+     "hidden": True},
 ]
+
+
+def tidy_text(text: str) -> str:
+    """Spaces tidied, line breaks kept: a list stays a list, paragraphs stay paragraphs."""
+    lines = (" ".join(line.split()) for line in text.splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def layout(meta) -> dict | None:
+    """Where a part sits in its original document: a table row keeps its table, header and
+    cells, so it can be written back as a table row. None for text."""
+    if meta.table_cells is None:
+        return None
+    return {"kind": "table_row", "table": meta.table_key, "header": meta.table_header,
+            "cells": list(meta.table_cells)}
 
 
 def _columns() -> list[dict]:
@@ -221,7 +239,8 @@ def _match(hit, bands: Bands, rank: int) -> dict:
     band = bands.band(hit.score)
     return {"rank": rank, "section": m.section.value, "section_label": _team(m.section),
             "score": round(hit.score, 4), "band": band.key, "band_label": band.match,
-            "text": " ".join(hit.chunk.text.split()),
+            "text": tidy_text(hit.chunk.text),
+            "layout": layout(m),
             "source": {"label": source_label(hit), "file": m.source_file,
                        "page": m.page_number, "clause": m.clause_id,
                        "heading": m.heading_path[-1] if m.heading_path else None,
@@ -255,7 +274,8 @@ def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
     row = {"id": pid, "chunk_id": meta.chunk_id, "clause": clause_name(m),
            "part": meta.element_type.value,
            "part_label": "Table row" if meta.element_type.value == "table_row" else "Text",
-           "draft_text": " ".join(m.draft.text.split()),
+           "draft_text": tidy_text(m.draft.text),
+           "layout": layout(meta),
            "filed_under": {"section": filed.value, "label": filed_label,
                            "confidence": confidence,
                            "reason": decision.reason if decision is not None and
