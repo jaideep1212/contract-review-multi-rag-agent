@@ -158,57 +158,48 @@ def _sheet(doc, name):
     return next(s for s in doc["sheets"] if s["name"] == name)
 
 
-def test_document_has_the_five_sheets_and_the_choices(review):
+def test_document_has_the_five_sheets(review):
     doc = _doc(review)
     assert doc["schema"] == "contract-review/report-1"
     assert [s["name"] for s in doc["sheets"]] == ["Legal", "Manufacturing", "Service",
                                                   "Sustainability", "No close match"]
-    assert doc["choices"]["use"] == [{"value": "knowledge_base", "label": "Knowledge base"},
-                                     {"value": "draft_contract", "label": "Draft contract"}]
-    assert [c["value"] for c in doc["choices"]["section"]] == [
-        "legal", "manufacturing", "service", "sustainability"]
     assert doc["ai"] is None and doc["summary"] is None
     assert doc["settings"]["close_match_limit"] == 0.70
+    assert doc["settings"]["instructions_required_below"] == 0.80
     json.dumps(doc)                                          # plain JSON all the way
 
 
-def test_team_row_has_passage_score_source_and_reviewer_fields(review):
+def test_team_row_has_passage_score_instructions_and_generated_fields(review):
     row = next(r for r in _sheet(_doc(review), "Service")["rows"]
                if "P1 incidents" in r["draft_text"])
     assert row["id"].startswith("P") and row["clause"] == "Clause 4.2 - Service Levels"
+    assert row["headings"] == ["4 Service Terms", "4.2 Service Levels"]
     assert row["filed_under"]["section"] == "service" and row["filed_under"]["confidence"] >= 0.6
     (best,) = row["matches"]
     assert best["section"] == "service" and best["score"] >= 0.70
-    assert best["band"] in ("very_close", "close")
     assert best["source"]["label"].startswith("Service terms/service_terms.pdf, page 4")
-    assert (best["source"]["file"], best["source"]["page"]) == (
-        "Service terms/service_terms.pdf", 4)
-    assert row["reviewer"] == {"use": None, "section": None, "notes": ""}
-    assert row["ai"] is None and row["ai_suggestion"] is None
+    assert row["reviewer"] == {"instructions": ""}
+    assert row["generated"] == {"text": None, "confidence": None, "reason": None}
 
 
-def test_columns_describe_the_sheet_for_any_viewer(review):
-    sheet = _sheet(_doc(review), "Service")
-    cols = {c["label"]: c for c in sheet["columns"]}
-    assert cols["Similarity score"] == {"key": "matches.0.score", "label": "Similarity score",
-                                        "type": "score", "width": 11}
-    assert cols["Final contract should use"]["type"] == "input_choice"
-    assert cols["Final contract should use"]["choices"] == "use"
-    assert cols["Reviewer notes"]["type"] == "input_text"
-    assert "Section in final contract" not in cols
+def test_every_sheet_has_the_seven_columns_plus_hidden_ids(review):
+    for sheet in _doc(review)["sheets"]:
+        cols = sheet["columns"]
+        assert [c["label"] for c in cols] == [
+            "Clause", "Draft text", "Closest knowledge-base passage", "Similarity score",
+            "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part"]
+        assert [c["label"] for c in cols if c.get("hidden")] == ["Id", "Headings", "Part"]
+        kinds = {c["label"]: c["type"] for c in cols}
+        assert (kinds["Instructions"], kinds["Generated text"], kinds["Confidence score"]) == (
+            "input_text", "output_text", "output_number")
 
 
-def test_parts_below_the_limit_go_to_no_close_match_with_two_teams(review):
-    doc = _doc(review)
-    sheet = _sheet(doc, "No close match")
+def test_parts_below_the_limit_go_to_no_close_match(review):
+    sheet = _sheet(_doc(review), "No close match")
     pvc = next(r for r in sheet["rows"] if "PVC" in r["draft_text"])
     assert pvc["filed_under"]["section"] == "general"
     assert pvc["why_here"].startswith("No team reached 0.60 confidence")
-    assert {m["section"] for m in pvc["matches"]} == {"legal", "service"}
-    assert pvc["matches"][0]["score"] >= pvc["matches"][1]["score"]
-    labels = [c["label"] for c in sheet["columns"]]
-    assert labels[-3:] == ["Section in final contract", "Final contract should use",
-                           "Reviewer notes"]
+    assert pvc["matches"][0]["score"] >= pvc["matches"][1]["score"]   # best first
 
 
 def test_every_part_once_with_ids_in_draft_order(review):
@@ -219,7 +210,7 @@ def test_every_part_once_with_ids_in_draft_order(review):
                                                   range(1, len(review.matches) + 1))
 
 
-def test_ai_results_go_into_the_rows(review):
+def test_ai_results_go_into_the_json_rows(review):
     from contract_review.retrieval.compare import Assessment, Difference
     from contract_review.retrieval.report import PartAdvice
     m = next(m for m in review.matches if "P1 incidents" in m.draft.text)
@@ -230,17 +221,11 @@ def test_ai_results_go_into_the_rows(review):
     advice = {cid: PartAdvice(part_id="P2", use="knowledge_base", section="service",
                               reason="The terms require one hour.")}
     doc = _doc(review, assessments=a, advice=advice, ai_info={"calls": 2})
-    sheet = _sheet(doc, "Service")
-    row = next(r for r in sheet["rows"] if r["chunk_id"] == cid)
-    assert row["ai"]["verdict"] == "deviates" and row["ai"]["verdict_label"] == "Deviates"
-    assert row["ai"]["explanation"].startswith("Two hours instead of one.\n- P1 response")
+    row = next(r for r in _sheet(doc, "Service")["rows"] if r["chunk_id"] == cid)
+    assert row["ai"]["verdict"] == "deviates"
     assert row["ai"]["differences"][0]["knowledge_base_says"] == "one hour"
-    assert row["ai_suggestion"] == {"use": "knowledge_base", "section": "service",
-                                    "reason": "The terms require one hour."}
-    assert row["reviewer"]["use"] is None                        # left to the reviewer
-    labels = [c["label"] for c in sheet["columns"]]
-    assert labels[-6:] == ["AI verdict", "AI explanation", "AI suggests: use", "AI reason",
-                           "Final contract should use", "Reviewer notes"]
+    assert row["ai_suggestion"]["use"] == "knowledge_base"
+    assert row["reviewer"]["instructions"] == ""                 # left to the reviewer
     assert doc["ai"] == {"calls": 2}
 
 
@@ -269,44 +254,46 @@ def test_workbook_follows_the_document(review, tmp_path):
     wb = _workbook(review, tmp_path)
     assert wb.sheetnames == ["Legal", "Manufacturing", "Service", "Sustainability",
                              "No close match"]
-    header, rows = _rows(wb["Service"])
-    assert header == ["Id", "Clause", "Part", "Draft text", "Section confidence",
-                      "Closest knowledge-base passage", "Source", "Similarity score", "Match",
-                      "Final contract should use", "Reviewer notes"]
-    first = next(r for r in rows if "P1 incidents" in r["Draft text"])
-    assert first["Source"].startswith("Service terms/service_terms.pdf, page 4")
-    assert first["Similarity score"] >= 0.70 and first["Match"] in ("Very close match",
-                                                                    "Close match")
     ws = wb["Service"]
-    assert [dv.formula1 for dv in ws.data_validations.dataValidation] == [
-        '"Knowledge base,Draft contract"']
-    assert ws.cell(row=5, column=8).number_format == "0.00"
-    assert ws["A2"].value.startswith("Yellow columns are for the reviewer")
+    header, rows = _rows(ws)
+    assert header == [
+        "Clause", "Draft text", "Closest knowledge-base passage", "Similarity score",
+        "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part"]
+    assert [ws.column_dimensions[x].hidden for x in "HIJ"] == [True, True, True]
+    first = next(r for r in rows if "P1 incidents" in r["Draft text"])
+    assert first["Similarity score"] >= 0.70 and first["Instructions"] is None
+    assert first["Id"].startswith("P") and first["Headings"] == \
+        "4 Service Terms > 4.2 Service Levels"
+    assert ws.cell(row=5, column=4).number_format == "0.00"
+    assert ws["A2"].value.startswith("Instructions (yellow)")
+    assert "below 0.80 (red while empty)" in ws["A2"].value
 
 
-def test_no_close_match_sheet_in_excel(review, tmp_path):
+def test_required_instructions_are_highlighted(review, tmp_path):
     wb = _workbook(review, tmp_path)
-    _, rows = _rows(wb["No close match"])
-    pvc = next(r for r in rows if "PVC" in r["Draft text"])
-    assert {pvc["Best section"], pvc["2nd section"]} == {"Legal", "Service"}
-    choices = {dv.formula1 for dv in wb["No close match"].data_validations.dataValidation}
-    assert choices == {'"Legal,Manufacturing,Service,Sustainability"',
-                       '"Knowledge base,Draft contract"'}
+    ws = wb["No close match"]
+    _, rows = _rows(ws)
+    assert any("PVC" in r["Draft text"] for r in rows)
+    (cf,) = list(ws.conditional_formatting)
+    assert str(cf.sqref).startswith("E5:E")                     # the Instructions column
+    assert cf.rules[0].formula == ['AND(OR(D5="",D5<0.8),LEN(TRIM(E5))=0)']
     assert sum(len(_rows(wb[s])[1]) for s in wb.sheetnames) == len(review.matches)
     assert wb["Manufacturing"]["A5"].value == "No draft parts on this sheet."
 
 
-def test_choice_values_show_as_labels_in_excel(review, tmp_path):
+def test_filled_in_document_converts_to_excel(review, tmp_path):
     from openpyxl import load_workbook
 
     from contract_review.retrieval.excel_report import write_workbook
     doc = _doc(review)
     row = _sheet(doc, "Service")["rows"][0]
-    row["reviewer"].update(use="draft_contract", notes="Agreed with Legal.")  # as a web page would
-    wb = load_workbook(write_workbook(doc, tmp_path / "edited.xlsx"))
-    _, rows = _rows(wb["Service"])
-    assert (rows[0]["Final contract should use"], rows[0]["Reviewer notes"]) == (
-        "Draft contract", "Agreed with Legal.")
+    row["reviewer"]["instructions"] = "Change to one hour."        # as a web page would
+    row["generated"] = {"text": "Within one hour.", "confidence": 0.93, "reason": "Done."}
+    ws = load_workbook(write_workbook(doc, tmp_path / "edited.xlsx"))["Service"]
+    _, rows = _rows(ws)
+    assert (rows[0]["Instructions"], rows[0]["Generated text"], rows[0]["Confidence score"]) \
+        == ("Change to one hour.", "Within one hour.", 0.93)
+    assert ws.cell(row=5, column=7).comment.text == "Done."
 
 
 # ---------- Output names ----------
@@ -500,21 +487,15 @@ def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeyp
     assert "about $0.04" in screen and "Usage per call:" in screen
 
 
-def test_llm_excel_has_the_ai_columns(cli, tmp_path, monkeypatch):
+def test_llm_keeps_the_seven_columns_in_excel(cli, tmp_path, monkeypatch):
     from openpyxl import load_workbook
     _fake_comparer(monkeypatch)
     _, out_dir = run_cli(cli, tmp_path, "--llm")
     (xlsx,) = out_dir.glob("*_report_*.xlsx")
-    wb = load_workbook(xlsx)
-    header, rows = _rows(wb["Service"])
-    assert header[-6:] == ["AI verdict", "AI explanation", "AI suggests: use", "AI reason",
-                           "Final contract should use", "Reviewer notes"]
-    assert rows and all(r["AI suggests: use"] == "Knowledge base" for r in rows)
-    assert all(r["Final contract should use"] is None for r in rows)
-    _, rows = _rows(wb["No close match"])
-    pvc = next(r for r in rows if "PVC" in r["Draft text"])
-    assert (pvc["AI suggests: section"], pvc["AI verdict"]) == ("Sustainability",
-                                                                "Not covered")
+    header, rows = _rows(load_workbook(xlsx)["Service"])
+    assert header[:7] == ["Clause", "Draft text", "Closest knowledge-base passage",
+                          "Similarity score", "Instructions", "Generated text",
+                          "Confidence score"]
 
 
 def test_report_survives_a_failed_last_call(cli, tmp_path, monkeypatch):

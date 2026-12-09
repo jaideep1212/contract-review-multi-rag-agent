@@ -13,6 +13,10 @@ fields the reviewer fills in. REPORT_FORMAT in .env decides how it is saved: the
 itself (json), or converted to a workbook (excel, the default).
 
 The draft is processed in memory only; the report (and the token CSV) is all that is written.
+
+Next step: the reviewer fills in Instructions in the workbook, then
+    python -m contract_review.retrieval.final_contract reports\\new_contract_report_<t>.xlsx
+writes the final contract (final_contract.py).
 """
 from __future__ import annotations
 
@@ -137,7 +141,9 @@ def main(argv: list[str] | None = None) -> int:
 
     _utf8_stdout()
     from contract_review.agents.report_agent import ReportAgent
+    from contract_review.retrieval.final_contract import instructions_required_below
     agent = ReportAgent(comparer, bands=bands, general_below=classify_config.general_below,
+                        instructions_below=instructions_required_below(args.env_file),
                         overview_comparer=overview_comparer)
     ai = None
     if comparer is not None:
