@@ -342,7 +342,10 @@ class _Emitter:
         if caption is None and self.sheet is not None:
             caption = self._take_caption(el.page, None)     # Excel: the cell above the table
         table = None
-        if el.table_html:
+        if el.table_rows:                                   # PDF text layer: exact cells
+            grid = [[fix_text(c, self.ctx.config) for c in row] for row in el.table_rows]
+            table = normalize_table(grid, caption=caption)
+        if table is None and el.table_html:
             from bs4 import BeautifulSoup
             tag = BeautifulSoup(MIDNIGHT.sub(r"\1", el.table_html), "html.parser").find("table")
             grid = html_table_rows(tag) if tag else []
