@@ -8,14 +8,16 @@
        document - and the rows to complete are listed.
     3. every row gets its text for the final contract:
          Instructions given            the AI rewrites the draft text as instructed
-         no Instructions, score >= .80 the draft text is kept; parts that came out of the PDF
-                                       untidy (table rows, text read from an image) are
-                                       rephrased by the AI into clean contract text without
-                                       changing their content
+         no Instructions, score >= .80 the draft text is kept as it is - a table row stays a
+                                       table row with its cells, a list stays a list; only
+                                       text that came out of the PDF untidy (text read from
+                                       an image, a table row without its cells) is rephrased
+                                       by the AI without changing its content
        and every AI-written text is scored by a second AI call: how well it does what was
        asked, 0 to 1 (Confidence score). Text kept unchanged scores 1.00 without a call.
     4. written out:
-         <draft>_final_contract_<t>.docx   the contract, in the draft's order and headings
+         <draft>_final_contract_<t>.docx   the contract, in the draft's order and headings;
+                                           the rows of a draft table form a real Word table
          the workbook                      Generated text + Confidence score filled in (the
                                            scorer's reason as a comment on the score)
          <draft>_contract_usage_<t>.csv    tokens of every AI call of this step
@@ -26,6 +28,7 @@ LLM_WORKERS.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -36,14 +39,16 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
-__all__ = ["ContractPart", "check_instructions", "instructions_required_below", "main",
-           "read_workbook", "update_workbook", "write_contract", "write_word"]
+__all__ = ["ContractPart", "as_table", "check_instructions", "instructions_required_below",
+           "main", "read_workbook", "row_text", "update_workbook", "write_contract",
+           "write_word"]
 
 HEADER_ROW = 4
 COLUMNS = {"clause": "Clause", "draft": "Draft text", "passage": "Closest knowledge-base passage",
            "score": "Similarity score", "instructions": "Instructions",
            "generated": "Generated text", "confidence": "Confidence score", "id": "Id",
-           "headings": "Headings", "part": "Part"}
+           "headings": "Headings", "part": "Part", "layout": "Layout",
+           "passage_layout": "Passage layout"}
 REQUIRED = ("clause", "draft", "score", "instructions", "generated", "confidence", "id")
 
 
@@ -75,8 +80,11 @@ class ContractPart:
     instructions: str
     headings: list[str]
     part: str                     # text / table_row / list
+    layout: dict | None = None    # table row: {"table", "header", "cells"}; None for text
+    passage_layout: dict | None = None    # the same for the knowledge-base passage
     # results
     text: str | None = None
+    cells: list[str] | None = None        # a table row's new cells
     confidence: float | None = None
     reason: str = ""
     how: str = ""                 # kept / tidied / instructed / failed
@@ -86,6 +94,33 @@ class ContractPart:
     def order(self) -> int:
         digits = re.sub(r"\D", "", self.id)
         return int(digits) if digits else 10**9
+
+    @property
+    def table(self) -> str | None:
+        """The table this part is a row of (None for text)."""
+        return self.layout.get("table") if self.layout and self.layout.get("cells") else None
+
+    @property
+    def header(self) -> list[str] | None:
+        return self.layout.get("header") if self.layout else None
+
+
+def _layout(value) -> dict | None:
+    """The JSON of a Layout cell; None if empty or not a table row."""
+    if not value:
+        return None
+    try:
+        data = json.loads(str(value))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("cells"), list):
+        return None
+    header = data.get("header")
+    if header is not None and (not isinstance(header, list) or
+                               len(header) != len(data["cells"])):
+        return None                                   # broken by hand: read as text
+    return {"table": str(data.get("table") or ""), "header": header,
+            "cells": [str(c or "") for c in data["cells"]]}
 
 
 def read_workbook(path: str | Path) -> list[ContractPart]:
@@ -119,7 +154,10 @@ def read_workbook(path: str | Path) -> list[ContractPart]:
                 score=float(score) if isinstance(score, (int, float)) else None,
                 instructions=str(values[at["instructions"]] or "").strip(),
                 headings=[h.strip() for h in str(heads or "").split(" > ") if h.strip()],
-                part=str(values[at["part"]] or "text") if "part" in at else "text"))
+                part=str(values[at["part"]] or "text") if "part" in at else "text",
+                layout=_layout(values[at["layout"]]) if "layout" in at else None,
+                passage_layout=_layout(values[at["passage_layout"]])
+                if "passage_layout" in at else None))
     wb.close()
     if not parts:
         raise ValueError(f"{Path(path).name}: no draft parts found - is this a review workbook?")
@@ -137,6 +175,11 @@ def check_instructions(parts: list[ContractPart], limit: float) -> list[Contract
 
 class ContractText(BaseModel):
     text: str = Field(description="The contract text for this part, and nothing else")
+
+
+class TableRowText(BaseModel):
+    cells: list[str] = Field(description="The new cells of this table row, one per column, "
+                                         "in the order of the header")
 
 
 class TextScore(BaseModel):
@@ -164,7 +207,22 @@ including numbers, deadlines, parties and defined terms.
 - Do not add facts, numbers or obligations that are in neither the draft, the passage nor the \
 instructions.
 - Write in the draft's contract style. Return only the contract text - no comments, no \
-headings, no clause number."""
+headings, no clause number.
+- Keep the draft's format: a list stays a list (one item per line, starting with "- "), \
+paragraphs stay paragraphs (separated by an empty line). Content taken from the knowledge-base \
+passage is fitted into this format."""
+
+WRITE_ROW_SYSTEM = """\
+You draft a commercial contract for a reviewer at Vestas. The part you get is ONE ROW OF A \
+TABLE in the draft contract: you get the table's column names, the row's cells, the closest \
+passage from Vestas' knowledge base and the reviewer's instructions for this row.
+
+Return the new cells of this row - exactly one cell per column, in the same order:
+- Follow the instructions fully. Where they refer to the knowledge base, use the passage.
+- Change only what the instructions require; keep every other cell exactly as it is.
+- Do not add facts, numbers or obligations that are in neither the row, the passage nor the \
+instructions.
+- A cell holds what its column name says; keep cells as short as the draft's."""
 
 TIDY_SYSTEM = """\
 You prepare one part of a draft contract for the final contract. The text was extracted from a \
@@ -174,7 +232,8 @@ PDF and may be untidy: table cells joined with ';' or '|', column names in front
 Rewrite it as clean, readable contract text:
 - Keep every fact, number, deadline, party, condition and obligation exactly as it is.
 - Do not add, remove or change any meaning. Do not summarise.
-- A table row becomes one clear sentence or a short list item.
+- Keep its format: a list stays a list (one item per line, starting with "- "), paragraphs \
+stay paragraphs. A table row without its table becomes one clear sentence.
 Return only the text."""
 
 SCORE_SYSTEM = """\
@@ -193,15 +252,48 @@ KEEP_REASON = "Draft text kept unchanged (no instructions; similarity {score:.2f
 
 
 def needs_tidy(p: ContractPart) -> bool:
-    """Text that came out of the PDF untidy - rephrased, not copied."""
+    """Text that came out of the PDF untidy - rephrased, not copied. A table row with its
+    cells is not untidy: it is written back as a table row."""
+    if p.table:
+        return False
     t = p.draft_text
     return p.part == "table_row" or "|" in t or t.startswith("Text in image:")
 
 
+def as_table(header: list[str] | None, cells: list[str]) -> str:
+    """One row in its original format, for the AI: a small markdown table with its header."""
+    def line(values):
+        return "| " + " | ".join(" ".join(str(v).split()) for v in values) + " |"
+    if not header:
+        return line(cells)
+    return "\n".join([line(header), "|" + "---|" * len(header), line(cells)])
+
+
+def _passage(p: ContractPart) -> str:
+    """The knowledge-base passage in the format it has in its own document."""
+    if p.passage_layout:
+        return ("(one row of a table in the knowledge base)\n"
+                + as_table(p.passage_layout["header"], p.passage_layout["cells"]))
+    return p.passage or "(none)"
+
+
+def row_text(header: list[str] | None, cells: list[str]) -> str:
+    """A table row as one line for the workbook: 'Schedule: 1; Document: ...'."""
+    if not header:
+        return ": ".join(c for c in cells if c)
+    return "; ".join(f"{h}: {c}" for h, c in zip(header, cells) if c)
+
+
 def _ask_write(comparer, p: ContractPart):
+    if p.instructions and p.table:
+        content = (f"CLAUSE: {p.clause}\n\nTHE ROW IN THE DRAFT (column names first):\n"
+                   f"{as_table(p.header, p.layout['cells'])}\n\nCLOSEST KNOWLEDGE-BASE "
+                   f"PASSAGE:\n{_passage(p)}\n\nREVIEWER'S INSTRUCTIONS:\n{p.instructions}")
+        return comparer.ask(WRITE_ROW_SYSTEM, content, TableRowText, purpose="write table row",
+                            item=f"{p.id} {p.clause}")
     if p.instructions:
         content = (f"CLAUSE: {p.clause}\n\nDRAFT TEXT:\n{p.draft_text}\n\nCLOSEST KNOWLEDGE-BASE "
-                   f"PASSAGE:\n{p.passage or '(none)'}\n\nREVIEWER'S INSTRUCTIONS:\n"
+                   f"PASSAGE:\n{_passage(p)}\n\nREVIEWER'S INSTRUCTIONS:\n"
                    f"{p.instructions}")
         return comparer.ask(WRITE_SYSTEM, content, ContractText, purpose="write clause",
                             item=f"{p.id} {p.clause}")
@@ -213,23 +305,50 @@ def _ask_write(comparer, p: ContractPart):
 def _ask_score(comparer, p: ContractPart):
     task = (f"Follow the reviewer's instructions: {p.instructions}" if p.instructions else
             "Rewrite the extracted text as clean contract text without changing its meaning.")
-    content = (f"DRAFT TEXT:\n{p.draft_text}\n\nCLOSEST KNOWLEDGE-BASE PASSAGE:\n"
-               f"{p.passage or '(none)'}\n\nWHAT WAS ASKED:\n{task}\n\nNEW TEXT:\n{p.text}")
+    if p.table and p.cells is not None:
+        draft = as_table(p.header, p.layout["cells"])
+        new = as_table(p.header, p.cells)
+    else:
+        draft, new = p.draft_text, p.text
+    content = (f"DRAFT TEXT:\n{draft}\n\nCLOSEST KNOWLEDGE-BASE PASSAGE:\n"
+               f"{_passage(p)}\n\nWHAT WAS ASKED:\n{task}\n\nNEW TEXT:\n{new}")
     return comparer.ask(SCORE_SYSTEM, content, TextScore, purpose="score clause",
                         item=f"{p.id} {p.clause}")
 
 
+def _keep(p: ContractPart) -> ContractPart:
+    if p.table:
+        p.cells = list(p.layout["cells"])
+        p.text = row_text(p.header, p.cells)
+    else:
+        p.text = p.draft_text.strip()
+    p.confidence, p.how = 1.0, "kept"
+    p.reason = KEEP_REASON.format(score=p.score or 0.0)
+    return p
+
+
+def _fail(p: ContractPart, problem: str) -> ContractPart:
+    p.how, p.text, p.confidence, p.cells = "failed", None, None, None
+    p.reason = f"Not written: {problem}. The draft text is used."
+    return p
+
+
 def _work(comparer, p: ContractPart) -> ContractPart:
     if not p.instructions and not needs_tidy(p):
-        p.text, p.confidence, p.how = " ".join(p.draft_text.split()), 1.0, "kept"
-        p.reason = KEEP_REASON.format(score=p.score or 0.0)
-        return p
+        return _keep(p)
     answer, problem = _ask_write(comparer, p)
-    if answer is None or not answer.text.strip():
-        p.how, p.text, p.confidence = "failed", None, None
-        p.reason = f"Not written: {problem or 'the answer was empty'}. The draft text is used."
-        return p
-    p.text = answer.text.strip()
+    if answer is None:
+        return _fail(p, problem or "no answer")
+    if isinstance(answer, TableRowText):
+        cells = [" ".join(str(c).split()) for c in answer.cells]
+        if len(cells) != len(p.layout["cells"]):
+            return _fail(p, f"the AI returned {len(cells)} cells for a row of "
+                            f"{len(p.layout['cells'])} columns")
+        p.cells, p.text = cells, row_text(p.header, cells)
+    else:
+        if not answer.text.strip():
+            return _fail(p, "the answer was empty")
+        p.text = answer.text.strip()
     p.how = "instructed" if p.instructions else "tidied"
     score, problem = _ask_score(comparer, p)
     if score is None:
@@ -291,6 +410,7 @@ def write_word(parts: list[ContractPart], path: str | Path, *, title: str,
     sub.runs[0].italic = True
 
     current: list[str] = []
+    table, table_key = None, None
     for p in parts:
         heads = [_clean_heading(h) for h in p.headings]
         if not heads and p.clause:
@@ -300,21 +420,94 @@ def write_word(parts: list[ContractPart], path: str | Path, *, title: str,
             common += 1
         for level, h in enumerate(heads[common:], start=common + 1):
             doc.add_heading(h, level=min(level, 3))
+            table_key = None                              # a heading ends a table
         current = heads
-        text = p.text if p.text else p.draft_text
-        style = "List Bullet" if p.part == "table_row" else None
-        blocks = [b.strip() for b in re.split(r"\n\s*\n|\n(?=[-•]\s)", text) if b.strip()]
-        for block in blocks:
-            line = re.sub(r"^[-•]\s+", "", " ".join(block.split()))
-            para = doc.add_paragraph(line, style=style or ("List Bullet" if block[:2] in
-                                                           ("- ", "• ") else None))
-            if p.how == "failed":
-                note = para.add_run(" [AI rewrite failed - draft text used; see the workbook]")
-                note.italic = True
+        if p.table:                                       # a row of a draft table
+            if table is None or table_key != p.table:
+                if table_key is not None:                 # two tables in a row stay apart
+                    doc.add_paragraph()
+                table, table_key = _new_table(doc, p.header, len(p.layout["cells"])), p.table
+            _add_row(table, p.cells if p.cells is not None else p.layout["cells"],
+                     failed=p.how == "failed")
+            continue
+        table_key = None
+        _add_text(doc, p.text if p.text else p.draft_text, failed=p.how == "failed")
+    for table in doc.tables:
+        _fit_columns(table, doc.sections[0])
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(path)
     return path
+
+
+FAILED_NOTE = " [AI rewrite failed - draft text used; see the workbook]"
+_BULLET = re.compile(r"^\s*(?:[-•▪◦●*–]|\u2022)\s+")
+
+
+def _add_text(doc, text: str, *, failed: bool) -> None:
+    """Text in its own format: one paragraph per line (the parser and the AI keep line
+    breaks), bullet lines as list items."""
+    para = None
+    for line in (ln.strip() for ln in text.splitlines()):
+        if not line:
+            continue
+        if _BULLET.match(line):
+            para = doc.add_paragraph(_BULLET.sub("", line), style="List Bullet")
+        else:
+            para = doc.add_paragraph(line)
+    if failed and para is not None:
+        para.add_run(FAILED_NOTE).italic = True
+
+
+def _new_table(doc, header: list[str] | None, columns: int):
+    """A Word table like the draft's: grid lines, the header row bold and shaded, repeated
+    on every page."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    table = doc.add_table(rows=0, cols=columns)
+    table.style = "Table Grid"
+    if header:
+        cells = table.add_row().cells
+        for cell, name in zip(cells, header):
+            run = cell.paragraphs[0].add_run(" ".join(str(name).split()))
+            run.bold = True
+            shading = OxmlElement("w:shd")
+            shading.set(qn("w:val"), "clear")
+            shading.set(qn("w:color"), "auto")
+            shading.set(qn("w:fill"), "D9E2F3")
+            cell._tc.get_or_add_tcPr().append(shading)
+        repeat = OxmlElement("w:tblHeader")
+        repeat.set(qn("w:val"), "true")
+        table.rows[0]._tr.get_or_add_trPr().append(repeat)
+    return table
+
+
+def _fit_columns(table, section) -> None:
+    """Column widths by content, like the draft's (a short 'Schedule' column, a wide
+    'Purpose' column); every column gets at least 12% of the page width."""
+    from docx.shared import Emu
+    width = section.page_width - section.left_margin - section.right_margin
+    longest = [max((len(r.cells[i].text) for r in table.rows), default=1) or 1
+               for i in range(len(table.columns))]
+    word = [max((len(w) for r in table.rows for w in r.cells[i].text.split()), default=1)
+            for i in range(len(table.columns))]
+    need = [max(min(50, n), 2.2 * w + 2) for n, w in zip(longest, word)]  # no word broken
+    shares = [max(0.12, n / sum(need)) for n in need]
+    shares = [x / sum(shares) for x in shares]
+    table.autofit = False
+    for i, share in enumerate(shares):
+        w = Emu(int(width * share))
+        table.columns[i].width = w
+        for cell in table.columns[i].cells:
+            cell.width = w
+
+
+def _add_row(table, values: list[str], *, failed: bool) -> None:
+    cells = table.add_row().cells
+    for cell, value in zip(cells, values):
+        cell.text = " ".join(str(value or "").split())
+    if failed:
+        cells[-1].paragraphs[0].add_run(FAILED_NOTE).italic = True
 
 
 def update_workbook(path: str | Path, parts: list[ContractPart]) -> Path:
