@@ -6,25 +6,36 @@ with the same layout - also one a reviewer has edited on a web page - converts t
 
   types of columns    text, number, score (coloured by its band), label (a choice value
                       shown with its label), input_choice (yellow, a dropdown of the
-                      document's choices), input_text (yellow, free text)
+                      document's choices), input_text (yellow, free text), output_text and
+                      output_number (green, filled in by the report agent later)
+  "hidden": true      a technical column kept but hidden (ids the agent reads back)
+
+Instructions cells are red while they are empty and the row's similarity score is below
+settings.instructions_required_below - the report agent refuses to write the contract then.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.comments import Comment
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 __all__ = ["write_workbook"]
 
-TEXT_LIMIT = 2000                    # characters per text cell (Excel allows 32,767)
+TEXT_LIMIT = 32000                   # characters per text cell (Excel allows 32,767): the
+                                     # draft text must arrive whole in the final contract
 FIRST_ROW = 5                        # rows 1-3: title and legend, row 4: column headers
 FONT = "Arial"
 HEADER_FILL = PatternFill("solid", start_color="1F3864")
 INPUT_HEADER_FILL = PatternFill("solid", start_color="FFD966")
 INPUT_FILL = PatternFill("solid", start_color="FFF2CC")
+OUTPUT_HEADER_FILL = PatternFill("solid", start_color="548235")
+OUTPUT_FILL = PatternFill("solid", start_color="E2EFDA")
+REQUIRED_FILL = PatternFill("solid", start_color="F8CBAD", end_color="F8CBAD")
 SCORE_FILLS = {"very_close": "C6EFCE", "close": "E2EFDA", "partial": "FFEB9C", "none": "F8CBAD"}
 THIN = Side(style="thin", color="BFBFBF")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
@@ -35,15 +46,16 @@ def write_workbook(doc: dict, path: str | Path) -> Path:
     path = Path(path)
     labels = {name: {c["value"]: c["label"] for c in options}
               for name, options in doc.get("choices", {}).items()}
-    limit = doc.get("settings", {}).get("close_match_limit", 0.70)
+    settings = doc.get("settings", {})
+    limit = settings.get("close_match_limit", 0.70)
+    required = settings.get("instructions_required_below")
     wb = Workbook()
     wb.remove(wb.active)
     for sheet in doc["sheets"]:
         ws = wb.create_sheet(sheet["name"][:31])
         cols = sheet["columns"]
-        _start(ws, sheet["title"], cols, limit,
-               has_section=any(c["key"] == "reviewer.section" for c in cols))
-        _fill(ws, sheet["rows"], cols, labels)
+        _start(ws, sheet["title"], cols, limit, required)
+        _fill(ws, sheet["rows"], cols, labels, required)
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
     return path
@@ -76,13 +88,19 @@ def _clip(text: str) -> str:
     return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT - 1] + "…"
 
 
-def _start(ws, title: str, cols: list[dict], limit: float, *, has_section: bool) -> None:
+def _start(ws, title: str, cols: list[dict], limit: float, required: float | None) -> None:
     ws["A1"] = title
     ws["A1"].font = Font(name=FONT, bold=True, size=13)
-    choose = ("Pick the section and the version for the final contract from the lists"
-              if has_section else "Pick the version for the final contract from the list")
-    ws["A2"] = (f"Yellow columns are for the reviewer: {choose} and add your own points in "
-                "Reviewer notes. Every other column comes from the review.")
+    keys = {c["key"] for c in cols}
+    if "reviewer.instructions" in keys:
+        ws["A2"] = ("Instructions (yellow): tell the report agent how to change the clause. "
+                    + (f"Required where the similarity score is below {required:.2f} (red "
+                       "while empty); " if required is not None else "")
+                    + "left empty, the draft text is kept. Generated text and Confidence "
+                      "score (green) are filled in when the final contract is written.")
+    else:
+        ws["A2"] = ("Yellow columns are for the reviewer. Every other column comes from the "
+                    "review.")
     ws["A3"] = (f"Similarity score: how close the passage is in meaning (1.00 = the same "
                 f"text). {limit:.2f} or more is a close match. A high score does not mean "
                 "the numbers, deadlines and limits are the same - compare them.")
@@ -90,13 +108,17 @@ def _start(ws, title: str, cols: list[dict], limit: float, *, has_section: bool)
         ws[cell].font = Font(name=FONT, size=10, italic=True)
     header_row = FIRST_ROW - 1
     for i, col in enumerate(cols, start=1):
-        is_input = col["type"].startswith("input")
+        kind = col["type"]
         c = ws.cell(row=header_row, column=i, value=col["label"])
-        c.font = Font(name=FONT, bold=True, color="000000" if is_input else "FFFFFF")
-        c.fill = INPUT_HEADER_FILL if is_input else HEADER_FILL
+        c.font = Font(name=FONT, bold=True,
+                      color="000000" if kind.startswith("input") else "FFFFFF")
+        c.fill = (INPUT_HEADER_FILL if kind.startswith("input") else
+                  OUTPUT_HEADER_FILL if kind.startswith("output") else HEADER_FILL)
         c.alignment = Alignment(wrap_text=True, vertical="center")
         c.border = BORDER
-        ws.column_dimensions[get_column_letter(i)].width = col.get("width", 15)
+        dim = ws.column_dimensions[get_column_letter(i)]
+        dim.width = col.get("width", 15)
+        dim.hidden = bool(col.get("hidden"))
     ws.row_dimensions[header_row].height = 32
     ws.freeze_panes = ws.cell(row=FIRST_ROW, column=2)
     ws.page_setup.orientation = "landscape"              # printing: all columns on one page
@@ -110,7 +132,7 @@ def _cell_value(row: dict, col: dict, labels: dict):
     kind = col["type"]
     if kind in ("label", "input_choice") and value is not None:
         return labels.get(col.get("choices"), {}).get(value, value)
-    if kind in ("score", "number") and isinstance(value, (int, float)):
+    if kind in ("score", "number", "output_number") and isinstance(value, (int, float)):
         return round(value, 2)
     if kind == "label" and value is None:
         return "-"
@@ -119,7 +141,8 @@ def _cell_value(row: dict, col: dict, labels: dict):
     return value
 
 
-def _fill(ws, rows: list[dict], cols: list[dict], labels: dict) -> None:
+def _fill(ws, rows: list[dict], cols: list[dict], labels: dict,
+          required: float | None = None) -> None:
     if not rows:
         ws.cell(row=FIRST_ROW, column=1, value="No draft parts on this sheet.").font = Font(
             name=FONT, italic=True)
@@ -132,8 +155,13 @@ def _fill(ws, rows: list[dict], cols: list[dict], labels: dict) -> None:
             c.border = BORDER
             if col["type"].startswith("input"):
                 c.fill = INPUT_FILL
-            if col["type"] in ("score", "number") and isinstance(c.value, (int, float)):
+            elif col["type"].startswith("output"):
+                c.fill = OUTPUT_FILL
+            if col["type"] in ("score", "number", "output_number") and isinstance(
+                    c.value, (int, float)):
                 c.number_format = "0.00"
+            if col["key"] == "generated.confidence" and value_at(row, "generated.reason"):
+                c.comment = Comment(value_at(row, "generated.reason"), "report agent")
             band = _band_at(row, col["key"]) if col["type"] == "score" else None
             if band in SCORE_FILLS:
                 c.fill = PatternFill("solid", start_color=SCORE_FILLS[band])
@@ -149,4 +177,12 @@ def _fill(ws, rows: list[dict], cols: list[dict], labels: dict) -> None:
         letter = get_column_letter(i)
         dv.add(f"{letter}{FIRST_ROW}:{letter}{end}")
         ws.add_data_validation(dv)
+    keys = [c["key"] for c in cols]
+    if required is not None and {"reviewer.instructions", "matches.0.score"} <= set(keys):
+        ins = get_column_letter(keys.index("reviewer.instructions") + 1)
+        score = get_column_letter(keys.index("matches.0.score") + 1)
+        ws.conditional_formatting.add(
+            f"{ins}{FIRST_ROW}:{ins}{end}",
+            FormulaRule(formula=[f'AND(OR({score}{FIRST_ROW}="",{score}{FIRST_ROW}<{required}),'
+                                 f'LEN(TRIM({ins}{FIRST_ROW}))=0)'], fill=REQUIRED_FILL))
     ws.auto_filter.ref = f"A{FIRST_ROW - 1}:{get_column_letter(len(cols))}{end}"
