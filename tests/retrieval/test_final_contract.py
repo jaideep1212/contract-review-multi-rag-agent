@@ -28,10 +28,12 @@ from contract_review.retrieval.final_contract import (  # noqa: E402
 from contract_review.retrieval.report_document import SHEET_COLUMNS  # noqa: E402
 
 
-def row(pid, clause, heads, text, passage, score, part="text"):
+def row(pid, clause, heads, text, passage, score, part="text", layout=None,
+        passage_layout=None):
     return {"id": pid, "clause": clause, "draft_text": text, "part": part,
-            "headings_text": " > ".join(heads),
-            "matches": [{"text": passage, "score": score, "band": "close"}] if passage else [],
+            "headings_text": " > ".join(heads), "layout": layout,
+            "matches": [{"text": passage, "score": score, "band": "close",
+                         "layout": passage_layout}] if passage else [],
             "reviewer": {"instructions": ""},
             "generated": {"text": None, "confidence": None, "reason": None}}
 
@@ -200,8 +202,8 @@ def test_full_run_writes_word_workbook_and_usage(tmp_path, fake, capsys):
         in paras
     assert texts.count("4 Service Terms") == 1                      # heading not repeated
     assert "NEW: Change the response time to one hour." in texts
-    assert ("List Bullet", "TIDY: Severity: P1; Initial response: 1 hour; Target workaround: "
-                           "8 hours") in paras
+    assert ("Normal", "TIDY: Severity: P1; Initial response: 1 hour; Target workaround: "
+                      "8 hours") in paras          # a table row without its cells: a sentence
     assert texts.index("NEW: Change the response time to one hour.") < texts.index(
         "NEW: Keep it as it is.")                                   # the draft's order
 
@@ -277,3 +279,131 @@ def test_not_a_review_workbook(tmp_path, capsys):
     Workbook().save(other)
     assert run(other, tmp_path) == 1
     assert "no draft parts found" in capsys.readouterr().err
+
+
+# ---------- The draft's format is kept: tables stay tables, lists stay lists ----------
+
+HEADER = ["Schedule", "Document", "Purpose"]
+SCHEDULES = [["1", "Product description and commercial model",
+              "Identifies Products, pricing structure, order process and renewal mechanism."],
+             ["2", "Quality and engineering requirements",
+              "Sets inspection, release, traceability and change-control obligations."],
+             ["6", "Sustainability reporting annex",
+              "Defines the environmental, human-rights and supply-chain evidence."]]
+KB_ROW = {"table": "kb:7", "header": ["Area", "Indicative commitment"],
+          "cells": ["Packaging", "Recycled content of at least 30%."]}
+
+
+def schedule_row(i, cells, score=0.91):
+    heads = ["6 Schedules", "6.1 Schedules"]
+    text = "; ".join(f"{h}: {c}" for h, c in zip(HEADER, cells))
+    return row(f"P{i}", "Clause 6.1 - Schedules (one row of a table)", heads, text,
+               "Schedule 3 sets the service levels.", score, "table_row",
+               layout={"kind": "table_row", "table": "d:12", "header": HEADER, "cells": cells})
+
+
+TABLE_DOC = {"settings": DOC["settings"], "choices": {}, "sheets": [
+    sheet("Legal", [
+        row("P1", "Clause 6.1 - Schedules", ["6 Schedules", "6.1 Schedules"],
+            "The following Schedules form part of this Agreement:", "x", 0.9),
+        schedule_row(2, SCHEDULES[0]), schedule_row(3, SCHEDULES[1], score=0.62),
+        schedule_row(4, SCHEDULES[2]),
+        row("P5", "Clause 6.2 - Order", ["6 Schedules", "6.2 Order of precedence"],
+            "In case of conflict:\n• the Agreement prevails;\n• then the Schedules.", "x", 0.88),
+        row("P6", "Clause 5.2 - Packaging", ["5 Sustainability", "5.2 Packaging"],
+            "Packaging shall be recyclable.", "Recycled content", 0.55,
+            passage_layout=KB_ROW)])]}
+
+
+class RowComparer(FakeComparer):
+    """Answers a table row with new cells (or a wrong number of them)."""
+
+    def __init__(self, cells=None):
+        super().__init__()
+        self.cells, self.contents = cells or ["2", "Quality", "Same."], {}
+
+    def ask(self, system, content, fmt, *, max_tokens=None, purpose="", item=""):
+        self.contents[(purpose, item.split()[0])] = content
+        if fmt is fc.TableRowText:
+            super().ask(system, content, TextScore, purpose=purpose, item=item)  # logs it
+            return fc.TableRowText(cells=self.cells), None
+        return super().ask(system, content, fmt, purpose=purpose, item=item)
+
+
+def table_workbook(tmp_path, instructions):
+    path = write_workbook(TABLE_DOC, tmp_path / "contract_draft_report_20261209-091500.xlsx")
+    wb = load_workbook(path)
+    ws = wb["Legal"]
+    header = [c.value for c in ws[4]]
+    for r in range(5, ws.max_row + 1):
+        pid = ws.cell(row=r, column=header.index("Id") + 1).value
+        if pid in instructions:
+            ws.cell(row=r, column=header.index("Instructions") + 1, value=instructions[pid])
+    wb.save(path)
+    return path
+
+
+def test_layout_is_read_back_from_the_workbook(tmp_path):
+    parts = read_workbook(table_workbook(tmp_path, {}))
+    p2 = next(p for p in parts if p.id == "P2")
+    assert p2.table == "d:12" and p2.header == HEADER and p2.layout["cells"] == SCHEDULES[0]
+    assert next(p for p in parts if p.id == "P1").table is None
+    assert next(p for p in parts if p.id == "P6").passage_layout["header"] == KB_ROW["header"]
+    assert not needs_tidy(p2)                              # cells known: nothing to tidy
+
+
+def test_broken_layout_cell_is_read_as_text():
+    assert fc._layout('{"header": ["a", "b"], "cells": ["1"]}') is None
+    assert fc._layout("not json") is None and fc._layout(None) is None
+
+
+def test_table_rows_become_one_word_table_with_their_header(tmp_path):
+    cells = ["2", "Quality and engineering requirements",
+             "Sets inspection, release and traceability obligations per ISO 9001."]
+    comparer = RowComparer(cells)
+    instructions = {"P3": "Add ISO 9001.", "P6": "Use the knowledge-base commitment."}
+    parts = fc.write_contract(read_workbook(table_workbook(tmp_path, instructions)),
+                              comparer, workers=1)
+    p2, p3 = parts[1], parts[2]
+    assert (p2.how, p2.cells, p2.confidence) == ("kept", SCHEDULES[0], 1.0)  # no AI call
+    assert not any(item == "P2" for _, item in comparer.contents)
+    assert (p3.how, p3.cells) == ("instructed", cells)
+    assert p3.text.startswith("Schedule: 2; Document: Quality")       # for the workbook
+    asked = comparer.contents[("write table row", "P3")]
+    assert "| Schedule | Document | Purpose |" in asked and "| 2 | Quality and" in asked
+    assert "| Schedule | Document | Purpose |" in comparer.contents[("score clause", "P3")]
+
+    word = fc.write_word(parts, tmp_path / "c.docx", title="Final contract", source="t")
+    doc = Document(word)
+    (table,) = doc.tables
+    grid = [[c.text for c in r.cells] for r in table.rows]
+    assert grid == [HEADER, SCHEDULES[0], cells, SCHEDULES[2]]          # the draft's table
+    assert table.rows[0].cells[0].paragraphs[0].runs[0].bold
+    texts = [p.text for p in doc.paragraphs]
+    assert texts.count("6.1 Schedules") == 1
+    assert not any("|" in t or "Schedule: 1" in t for t in texts)       # no pipes, no H: v
+
+
+def test_lists_stay_lists_and_knowledge_base_rows_are_shown_as_tables(tmp_path):
+    comparer = RowComparer()
+    parts = fc.write_contract(read_workbook(table_workbook(
+        tmp_path, {"P3": "x", "P6": "Use the knowledge-base commitment."})), comparer, workers=1)
+    asked = comparer.contents[("write clause", "P6")]
+    assert "one row of a table in the knowledge base" in asked
+    assert "| Area | Indicative commitment |" in asked
+    doc = Document(fc.write_word(parts, tmp_path / "c.docx", title="T", source="t"))
+    paras = [(p.style.name, p.text) for p in doc.paragraphs]
+    assert ("Normal", "In case of conflict:") in paras
+    assert ("List Bullet", "the Agreement prevails;") in paras
+    assert ("List Bullet", "then the Schedules.") in paras
+
+
+def test_wrong_number_of_cells_fails_and_keeps_the_draft_row(tmp_path):
+    comparer = RowComparer(["only one cell"])
+    parts = fc.write_contract(read_workbook(table_workbook(tmp_path, {"P3": "x", "P6": "y"})),
+                              comparer, workers=1)
+    p3 = parts[2]
+    assert p3.how == "failed" and "3 columns" in p3.reason
+    doc = Document(fc.write_word(parts, tmp_path / "c.docx", title="T", source="t"))
+    row3 = [c.text for c in doc.tables[0].rows[2].cells]
+    assert row3[:2] == SCHEDULES[1][:2] and "AI rewrite failed" in row3[2]

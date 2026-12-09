@@ -187,8 +187,10 @@ def test_every_sheet_has_the_seven_columns_plus_hidden_ids(review):
         cols = sheet["columns"]
         assert [c["label"] for c in cols] == [
             "Clause", "Draft text", "Closest knowledge-base passage", "Similarity score",
-            "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part"]
-        assert [c["label"] for c in cols if c.get("hidden")] == ["Id", "Headings", "Part"]
+            "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part",
+            "Layout", "Passage layout"]
+        assert [c["label"] for c in cols if c.get("hidden")] == [
+            "Id", "Headings", "Part", "Layout", "Passage layout"]
         kinds = {c["label"]: c["type"] for c in cols}
         assert (kinds["Instructions"], kinds["Generated text"], kinds["Confidence score"]) == (
             "input_text", "output_text", "output_number")
@@ -258,8 +260,9 @@ def test_workbook_follows_the_document(review, tmp_path):
     header, rows = _rows(ws)
     assert header == [
         "Clause", "Draft text", "Closest knowledge-base passage", "Similarity score",
-        "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part"]
-    assert [ws.column_dimensions[x].hidden for x in "HIJ"] == [True, True, True]
+        "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part",
+        "Layout", "Passage layout"]
+    assert [ws.column_dimensions[x].hidden for x in "HIJKL"] == [True] * 5
     first = next(r for r in rows if "P1 incidents" in r["Draft text"])
     assert first["Similarity score"] >= 0.70 and first["Instructions"] is None
     assert first["Id"].startswith("P") and first["Headings"] == \
@@ -558,3 +561,17 @@ def test_report_agent_without_a_model(review, tmp_path):
         agent.assess(review, [])
     with pytest.raises(ValueError, match="unknown report format"):
         agent.save(doc, tmp_path / "w.pdf", "pdf")
+
+
+def test_rows_keep_line_breaks_and_table_layout():
+    from types import SimpleNamespace
+
+    from contract_review.retrieval.report_document import layout, tidy_text
+    assert tidy_text("In case of  conflict:\n\n•  the Agreement\n• then") == \
+        "In case of conflict:\n• the Agreement\n• then"
+    row = SimpleNamespace(table_key="d:3", table_header=["Schedule", "Document"],
+                          table_cells=["1", "Product description"])
+    assert layout(row) == {"kind": "table_row", "table": "d:3",
+                           "header": ["Schedule", "Document"],
+                           "cells": ["1", "Product description"]}
+    assert layout(SimpleNamespace(table_key=None, table_header=None, table_cells=None)) is None
