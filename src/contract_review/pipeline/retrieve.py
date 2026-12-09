@@ -115,6 +115,9 @@ class DraftReview:
     sections: list[ClauseSection] = field(default_factory=list)   # one per clause, in order
     agent_runs: list = field(default_factory=list)       # AgentRun per agent: who did what
     timings: dict[str, float] = field(default_factory=dict)        # seconds per stage
+    # chunk id -> {team section: its most similar passage}: how close each draft part comes
+    # to every team, not only to the one it was filed under (the Excel "no close match" sheet)
+    section_best: dict[str, dict] = field(default_factory=dict)
 
     def by_clause(self) -> dict[str | None, list[ClauseMatches]]:
         """Matches grouped by clause number ("4.2" -> its chunks), in document order."""
