@@ -137,12 +137,12 @@ def chunk(doc: ParsedDocument, *, run_id: str,
           config: ChunkConfig | None = None) -> list[Chunk]:
     """Cut a parsed document into chunks with full metadata, in document order."""
     cfg = config or ChunkConfig()
-    pieces: list[tuple[str, ElementType, ParsedElement]] = []
-    for el in _merge_fragments(doc.elements, cfg):
-        pieces.extend(_pieces(el, cfg))
+    pieces: list[tuple[str, ElementType, ParsedElement, dict]] = []
+    for position, el in enumerate(_merge_fragments(doc.elements, cfg)):
+        pieces.extend(_pieces(el, cfg, table_key=f"{doc.doc_id}:{position}"))
 
     chunks = []
-    for index, (text, element_type, el) in enumerate(pieces):
+    for index, (text, element_type, el, table) in enumerate(pieces):
         section, method, confidence = classify_section(el, doc, cfg)
         chunks.append(Chunk.create(
             text,
@@ -161,6 +161,7 @@ def chunk(doc: ParsedDocument, *, run_id: str,
             element_type=element_type,
             page_number=el.page_number,
             run_id=run_id,
+            **table,
         ))
     return chunks
 
@@ -185,19 +186,26 @@ def classify_section(el: ParsedElement, doc: ParsedDocument,
 
 # ---------- Elements -> pieces of text ----------
 
-def _pieces(el: ParsedElement, cfg: ChunkConfig) -> list[tuple[str, ElementType, ParsedElement]]:
+def _pieces(el: ParsedElement, cfg: ChunkConfig, *,
+            table_key: str = "") -> list[tuple[str, ElementType, ParsedElement, dict]]:
+    """Text pieces of one element, each with its table layout (empty for text and images).
+    A table row keeps its cells and the header, so it can be written back as a table row."""
     if el.element_type == ElementType.TABLE and el.table is not None:
         table = el.table
         prefix = f"{table.caption} | " if table.caption else ""
-        out = [(prefix + table.row_text(i), ElementType.TABLE_ROW, el)
+        header = None if table.key_value else list(table.header)
+        out = [(prefix + table.row_text(i), ElementType.TABLE_ROW, el,
+                {"table_key": table_key, "table_header": header,
+                 "table_cells": list(table.rows[i])})
                for i in range(len(table.rows)) if table.row_text(i)]
         whole = (f"{table.caption}\n" if table.caption else "") + table.to_markdown()
         if cfg.keep_whole_tables and _words(whole) <= cfg.max_words:
-            out.append((whole, ElementType.TABLE, el))
+            out.append((whole, ElementType.TABLE, el,
+                        {"table_key": table_key, "table_header": header}))
         return out
     if el.element_type in (ElementType.TEXT, ElementType.LIST):
-        return [(part, el.element_type, el) for part in _split(el.text, cfg)]
-    return [(el.text, el.element_type, el)]                       # image
+        return [(part, el.element_type, el, {}) for part in _split(el.text, cfg)]
+    return [(el.text, el.element_type, el, {})]                   # image
 
 
 def _merge_fragments(elements: list[ParsedElement], cfg: ChunkConfig) -> list[ParsedElement]:

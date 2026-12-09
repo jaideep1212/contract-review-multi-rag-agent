@@ -102,6 +102,32 @@ def test_table_rows_are_separate_chunks_with_caption():
                for c in rows)
 
 
+def test_table_rows_keep_their_table_header_and_cells():
+    other = TableData(header=["KPI", "Target"], rows=[["Availability", "97%"]])
+    chunks = chunk(document(
+        element(SLA.to_markdown(), 0, kind=ElementType.TABLE, table=SLA),
+        element(PARAGRAPH, 1),
+        element(other.to_markdown(), 2, kind=ElementType.TABLE, table=other)), run_id="r")
+    rows = [c.metadata for c in chunks if c.metadata.element_type == ElementType.TABLE_ROW]
+    assert [m.table_cells for m in rows] == [["P1 Critical", "1 hour"],
+                                             ["P2 High", "4 business hours"],
+                                             ["Availability", "97%"]]
+    assert rows[0].table_header == ["Severity", "Initial response"]
+    assert rows[0].table_key == rows[1].table_key != rows[2].table_key   # one key per table
+    text = next(c.metadata for c in chunks if c.metadata.element_type == ElementType.TEXT)
+    assert (text.table_key, text.table_header, text.table_cells) == (None, None, None)
+
+
+def test_table_cells_survive_the_vector_store_payload():
+    from contract_review.pipeline.vector_store import _chunk_from_payload
+    c = next(c for c in chunk(document(element(SLA.to_markdown(), 0, kind=ElementType.TABLE,
+                                               table=SLA)), run_id="r")
+             if c.metadata.element_type == ElementType.TABLE_ROW)
+    back = _chunk_from_payload({**c.to_vector_metadata(), "text": c.text})
+    assert back.metadata.table_cells == ["P1 Critical", "1 hour"]
+    assert back.metadata.table_header == ["Severity", "Initial response"]
+
+
 def test_small_table_also_kept_whole_for_display():
     chunks = chunk(document(element(SLA.to_markdown(), 0, kind=ElementType.TABLE, table=SLA)),
                    run_id="r")
@@ -129,6 +155,8 @@ def test_key_value_table_rows():
     chunks = chunk(document(element(kv.to_markdown(), 0, kind=ElementType.TABLE, table=kv)),
                    run_id="r")
     assert chunks[0].text == "TERM: 36 months"
+    assert chunks[0].metadata.table_header is None          # no real header row
+    assert chunks[0].metadata.table_cells == ["TERM", "36 months"]
 
 
 # ---------- Images ----------
