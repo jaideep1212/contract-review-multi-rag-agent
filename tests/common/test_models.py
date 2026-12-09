@@ -1,7 +1,17 @@
 import pytest
+
 from contract_review.common.models import (
-    Chunk, ClassificationMethod, DocType, ElementType, ImageInfo, ParsedElement, Section,
-    SourceInfo, TableData, make_content_id, make_doc_id,
+    Chunk,
+    ClassificationMethod,
+    DocType,
+    ElementType,
+    ImageInfo,
+    ParsedElement,
+    Section,
+    SourceInfo,
+    TableData,
+    make_content_id,
+    make_doc_id,
 )
 
 BASE = dict(
@@ -98,4 +108,4 @@ def test_element_payload_must_match_type():
 
 def test_schema_version_bumped():
     from contract_review.common.models import SCHEMA_VERSION
-    assert SCHEMA_VERSION == "1.1"
+    assert SCHEMA_VERSION == "1.2"

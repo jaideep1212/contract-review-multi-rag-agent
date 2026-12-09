@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 if TYPE_CHECKING:
     from langchain_core.documents import Document
 
-SCHEMA_VERSION = "1.1"   # 1.1: TABLE_ROW and IMAGE element types
+SCHEMA_VERSION = "1.2"   # 1.1: TABLE_ROW and IMAGE element types; 1.2: table cells
 
 
 # ---------- Enums: the only allowed values ----------
@@ -108,6 +108,11 @@ class ChunkMetadata(BaseModel):
     heading_path: list[str] = Field(default_factory=list)  # ["Service", "Availability"]
     element_type: ElementType
     page_number: int | None = None
+
+    # Tables: the original layout, so a table row can be written back as a table row
+    table_key: str | None = None             # same value for every row of one table
+    table_header: list[str] | None = None    # None for a "Field | Value" table (no header)
+    table_cells: list[str] | None = None     # this row's cells, in header order
 
     # Provenance
     run_id: str
