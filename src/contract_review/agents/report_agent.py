@@ -12,6 +12,14 @@
                     4. saved in the format set by REPORT_FORMAT in .env: the JSON file, or
                        the Excel workbook converted from it (excel_report.py)
 
+    the reviewer fills in Instructions (required below INSTRUCTIONS_REQUIRED_BELOW, 0.80)
+
+    workbook ─► ReportAgent.write_contract (final_contract.py)
+                    5. refuses to start while Instructions are missing; then writes every
+                       part (AI where instructed or untidy, the draft text otherwise), scores
+                       every AI-written part with a second AI call, and the command writes
+                       the Word contract and fills Generated text + Confidence score
+
 The AI steps need a comparer (only with --llm). Two models can share the work (.env):
     LLM_COMPARE_MODEL   the clause comparisons - many calls, so a cheaper model fits
     LLM_MODEL           the last call - it sees every result
@@ -66,13 +74,14 @@ class AIResult:
 
 class ReportAgent:
     def __init__(self, comparer: ClauseComparer | None = None, *, bands: Bands | None = None,
-                 general_below: float = 0.60,
+                 general_below: float = 0.60, instructions_below: float = 0.80,
                  overview_comparer: ClauseComparer | None = None) -> None:
         """comparer: None without --llm - the report then has no AI columns."""
         self.comparer = comparer                                 # clause comparisons
         self.overview_comparer = overview_comparer or comparer   # the last call
         self.bands = bands or Bands()
         self.general_below = general_below
+        self.instructions_below = instructions_below
 
     # --- 1 and 2: the AI steps (--llm)
     def assess(self, review, teams: list[tuple[Section, list]]) -> AIResult:
@@ -117,7 +126,8 @@ class ReportAgent:
     def document(self, review, ai: AIResult | None = None, *,
                  only: Section | None = None) -> dict:
         return build_report(review, bands=self.bands, general_below=self.general_below,
-                            only=only, assessments=ai.assessments if ai else None,
+                            instructions_below=self.instructions_below, only=only,
+                            assessments=ai.assessments if ai else None,
                             advice=ai.advice if ai else None,
                             summary=ai.summary if ai else None, ai_info=ai.info if ai else None)
 
@@ -129,6 +139,19 @@ class ReportAgent:
             from contract_review.retrieval.excel_report import write_workbook
             return write_workbook(doc, path)
         raise ValueError(f"unknown report format {fmt!r}: use one of {', '.join(FORMATS)}")
+
+
+    # --- 5: the final contract, from the workbook the reviewer filled in
+    def write_contract(self, parts: list) -> list:
+        """Text and confidence for every part (final_contract.py). Parts that need the AI
+        (Instructions given, or untidy text) need a comparer; the rest are kept from the
+        draft. The caller has already checked that no Instructions are missing."""
+        from contract_review.retrieval.final_contract import needs_tidy, write_contract
+        if self.comparer is None and any(p.instructions or needs_tidy(p) for p in parts):
+            raise ValueError("writing the contract needs an AI model for the parts with "
+                             "instructions: set LLM_MODEL and its API key in .env")
+        workers = self.comparer.config.workers if self.comparer is not None else 1
+        return write_contract(parts, self.comparer, workers)
 
 
 def _summary(result, groups) -> dict:
