@@ -9,8 +9,9 @@ The JSON document is the report. Everything else is a view of it:
       "draft":    file, ids, created
       "settings": the close-match limit, the General limit, the score bands
       "choices":  values a reviewer can pick from lists (none at the moment)
-      "ai":       null, or the models and token usage (--llm)
-      "summary":  null, or the AI's executive summary, team summaries and priorities (--llm)
+      "ai":       null, or the models and token usage (not with --nollm)
+      "summary":  null, or the AI's executive summary, team summaries and priorities
+                  (not with --nollm)
       "sheets":   the five sheets, each with
                     "columns": what to show, in which order - key (path into a row), label,
                                type (text, score, label, input_choice, input_text), width
@@ -232,8 +233,8 @@ def layout(meta) -> dict | None:
             "cells": list(meta.table_cells)}
 
 
-# The AI's results per part (--llm), shown to the reviewer next to the similarity score so
-# they can be read before the Instructions are written. Only in a report made with --llm.
+# The AI's results per part, shown to the reviewer next to the similarity score so they can be
+# read before the Instructions are written. Not in a report made with --nollm.
 AI_COLUMNS = [
     {"key": "ai.verdict_label", "label": "AI verdict", "type": "label", "width": 14},
     {"key": "ai.explanation", "label": "AI explanation", "type": "text", "width": 55},
@@ -340,11 +341,11 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
                  ai_info: dict | None = None,
                  created: datetime | None = None) -> dict:
     """The JSON report document (a dict) for one review. assessments, advice, summary and
-    ai_info come from the report agent's AI steps (--llm) and are None without them."""
+    ai_info come from the report agent's AI steps and are None with --nollm."""
     bands = bands or Bands()
     ids = part_ids(review)
     where_to = placement(review, bands.close)
-    with_ai = assessments is not None or advice is not None      # --llm: AI columns
+    with_ai = assessments is not None or advice is not None      # AI columns unless --nollm
     decisions = {cid: d for d in getattr(review, "sections", []) for cid in d.chunk_ids}
     sheets = []
     for s in TEAM_SECTIONS:

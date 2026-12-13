@@ -1,7 +1,7 @@
 """report_agent.py - turns the master agent's combined result into the review report.
 
     DraftReview (5 parts) ─► ReportAgent
-        with --llm  1. the AI model compares every part with its passages (compare.py) -
+        by default  1. the AI model compares every part with its passages (compare.py) -
                        one call per part, several at a time; code verifies every quote
                     2. one last call takes all those results and writes the overview
                        (executive summary, team summaries, priorities) AND a suggestion for
@@ -20,7 +20,7 @@
                        every AI-written part with a second AI call, and the command writes
                        the Word contract and fills Generated text + Confidence score
 
-The AI steps need a comparer (only with --llm). Two models can share the work (.env):
+The AI steps need a comparer (not with --nollm). Two models can share the work (.env):
     LLM_COMPARE_MODEL   the clause comparisons - many calls, so a cheaper model fits
     LLM_MODEL           the last call - it sees every result
 (OpenAI gpt-... or Anthropic claude-...; LLM_COMPARE_MODEL empty = LLM_MODEL for both.)
@@ -76,18 +76,18 @@ class ReportAgent:
     def __init__(self, comparer: ClauseComparer | None = None, *, bands: Bands | None = None,
                  general_below: float = 0.60, instructions_below: float = 0.80,
                  overview_comparer: ClauseComparer | None = None) -> None:
-        """comparer: None without --llm - the report then has no AI columns."""
+        """comparer: None with --nollm - the report then has no AI columns."""
         self.comparer = comparer                                 # clause comparisons
         self.overview_comparer = overview_comparer or comparer   # the last call
         self.bands = bands or Bands()
         self.general_below = general_below
         self.instructions_below = instructions_below
 
-    # --- 1 and 2: the AI steps (--llm)
+    # --- 1 and 2: the AI steps (default; not with --nollm)
     def assess(self, review, teams: list[tuple[Section, list]]) -> AIResult:
         """teams: [(section, [ClauseMatches...])] - the parts to compare."""
         if self.comparer is None:
-            raise ValueError("the AI steps need a model: run with --llm")
+            raise ValueError("the AI steps need a model: run without --nollm")
         c, o = self.comparer, self.overview_comparer
         assessments = c.assess_all([m for _, ms in teams for m in ms])
         groups = group_clauses(teams, assessments, clause_name, TEAM_ORDER)

@@ -3,12 +3,14 @@
     python -m contract_review.retrieval.review drafts\\new_contract.pdf
         -> reports\\new_contract_report_<date-time>.xlsx     REPORT_FORMAT=excel in .env
         -> reports\\new_contract_report_<date-time>.json     REPORT_FORMAT=json
-    add --llm for the AI columns (and reports\\new_contract_llm_usage_<date-time>.csv)
+        -> reports\\new_contract_llm_usage_<date-time>.csv   tokens of every AI call
+    the AI compares every part with its passages (verdict, explanation, suggestion) by
+    default; --nollm leaves the AI out (no API calls, no AI columns, no usage CSV)
     other options: --out-dir reports  --section service  --top-k 3  --min-score 0.5
 
 The report is built first as one JSON document (report_document.py): five sheets - Legal,
 Manufacturing, Service, Sustainability and "No close match" - one row per draft part, with the
-closest knowledge-base passages, their scores, the AI's verdict and suggestion (--llm) and the
+closest knowledge-base passages, their scores, the AI's verdict and suggestion and the
 fields the reviewer fills in. REPORT_FORMAT in .env decides how it is saved: the document
 itself (json), or converted to a workbook (excel, the default).
 
@@ -75,10 +77,10 @@ def main(argv: list[str] | None = None) -> int:
                                      description="Review a contract draft against the "
                                                  "knowledge base.")
     parser.add_argument("draft", help="the draft file (PDF, Word, ...)")
-    parser.add_argument("--llm", action="store_true",
-                        help="add the AI's verdicts and suggestions (sends the clauses and "
-                             "their passages to the API of LLM_MODEL; needs OPENAI_API_KEY "
-                             "or ANTHROPIC_API_KEY)")
+    parser.add_argument("--nollm", action="store_true",
+                        help="no AI: leave out the AI's verdicts and suggestions (by default "
+                             "the clauses and their passages go to the API of LLM_MODEL, "
+                             "which needs OPENAI_API_KEY or ANTHROPIC_API_KEY)")
     parser.add_argument("--out-dir", default=str(REPORTS_DIR),
                         help="folder for the output files (default: reports)")
     parser.add_argument("--section", choices=[s.value for s in Section], help="one team only")
@@ -125,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     only = Section(args.section) if args.section else None
 
     comparer = overview_comparer = None
-    if args.llm:                                       # fail early, before the slow parts
+    if not args.nollm:                                 # fail early, before the slow parts
         from contract_review.retrieval.compare import ClauseComparer, CompareError, LLMConfig
         try:
             llm = LLMConfig.from_env(args.env_file)
@@ -133,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
             overview_comparer = comparer if comparer.config.model == llm.model \
                 else ClauseComparer(llm)                         # LLM_MODEL
         except CompareError as exc:
-            print(f"AI steps not possible: {exc}", file=sys.stderr)
+            print(f"AI steps not possible: {exc}. Run with --nollm for a report without "
+                  "the AI columns.", file=sys.stderr)
             return 1
 
     embedder = Embedder(EmbedConfig.from_env(args.env_file))

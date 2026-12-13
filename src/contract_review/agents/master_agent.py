@@ -16,7 +16,7 @@
                   the knowledge base's own General chunks (files with no team folder);
                   the best passages from any section are kept
                4. combine the answers into one DraftReview: 5 parts (4 teams + General)
-             ─► ReportAgent (report_agent.py, only with --llm) writes the final report
+             ─► ReportAgent (report_agent.py, not with --nollm) writes the final report
 
 The parse, chunk and embed steps are the same functions the ingestion uses
 (pipeline/parse.py, chunk.py, embed.py), with the same settings.

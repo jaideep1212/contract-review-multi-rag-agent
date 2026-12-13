@@ -373,10 +373,13 @@ def as_json(cli):
     settings.write_text(settings.read_text() + "REPORT_FORMAT=json\n")
 
 
-def run_cli(cli, tmp_path, *extra):
+def run_cli(cli, tmp_path, *extra, ai=False):
+    """ai=False adds --nollm (no API calls); ai=True runs the default, with the AI."""
     draft, settings, _ = cli
     out_dir = tmp_path / "out"
-    code = main([str(draft), "--env-file", str(settings), "--out-dir", str(out_dir), *extra])
+    flags = [] if ai else ["--nollm"]
+    code = main([str(draft), "--env-file", str(settings), "--out-dir", str(out_dir), *flags,
+                 *extra])
     return code, out_dir
 
 
@@ -417,7 +420,7 @@ def test_format_comes_only_from_the_settings(cli, tmp_path, capsys):
 def test_default_folder_is_reports(cli, tmp_path, monkeypatch):
     draft, settings, _ = cli
     monkeypatch.chdir(tmp_path)
-    assert main([str(draft), "--env-file", str(settings)]) == 0
+    assert main([str(draft), "--env-file", str(settings), "--nollm"]) == 0
     assert list((tmp_path / "reports").glob("contract_draft_report_*.xlsx"))
 
 
@@ -433,7 +436,8 @@ def test_empty_knowledge_base_is_explained(cli, tmp_path, capsys):
     draft, _, _ = cli
     empty = tmp_path / "empty.env"
     empty.write_text(f"VECTOR_STORE_PATH={tmp_path / 'nothing_here'}\n")
-    assert main([str(draft), "--env-file", str(empty), "--out-dir", str(tmp_path)]) == 1
+    assert main([str(draft), "--env-file", str(empty), "--out-dir", str(tmp_path),
+                 "--nollm"]) == 1
     assert "knowledge base is empty" in capsys.readouterr().err
 
 
@@ -502,7 +506,7 @@ def test_missing_draft(cli):
         main(["missing.pdf", "--env-file", str(settings)])
 
 
-# ---------- With --llm ----------
+# ---------- With the AI (the default) ----------
 
 def _fake_comparer(monkeypatch, overview_ok=True):
     from contract_review.retrieval import compare as compare_module
@@ -559,7 +563,7 @@ def _fake_comparer(monkeypatch, overview_ok=True):
 def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeypatch, capsys):
     calls = _fake_comparer(monkeypatch)
     as_json(cli)
-    code, out_dir = run_cli(cli, tmp_path, "--llm")
+    code, out_dir = run_cli(cli, tmp_path, ai=True)
     assert code == 0 and (calls["clauses"], calls["overview"]) == (4, 1)
     assert re.findall(r"- (P\d+) \[", calls["prompt"]) == ["P1", "P2", "P3", "P4"]
     names = sorted(p.name.split("_2")[0] + p.suffix for p in out_dir.iterdir())
@@ -580,7 +584,7 @@ def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeyp
 def test_llm_shows_the_ai_verdict_and_suggestion_in_excel(cli, tmp_path, monkeypatch):
     from openpyxl import load_workbook
     _fake_comparer(monkeypatch)
-    _, out_dir = run_cli(cli, tmp_path, "--llm")
+    _, out_dir = run_cli(cli, tmp_path, ai=True)
     (xlsx,) = out_dir.glob("*_report_*.xlsx")
     ws = load_workbook(xlsx)["Service"]
     header, rows = _rows(ws)
@@ -594,6 +598,14 @@ def test_llm_shows_the_ai_verdict_and_suggestion_in_excel(cli, tmp_path, monkeyp
     assert "AI verdict, explanation and suggestion" in ws["A3"].value
     (rule_range,) = [str(r.sqref) for r in ws.conditional_formatting]
     assert rule_range.startswith("H5")                   # red "required" moved with Instructions
+
+
+def test_llm_is_the_default_and_the_old_option_is_gone(cli, tmp_path, monkeypatch):
+    calls = _fake_comparer(monkeypatch)
+    code, _ = run_cli(cli, tmp_path, ai=True)                 # no option: the AI runs
+    assert code == 0 and calls["clauses"] == 4
+    with pytest.raises(SystemExit):
+        run_cli(cli, tmp_path, "--llm", ai=True)
 
 
 def test_without_llm_there_are_no_ai_columns(cli, tmp_path):
@@ -614,7 +626,7 @@ def test_suggestion_names_another_team():
 def test_report_survives_a_failed_last_call(cli, tmp_path, monkeypatch):
     _fake_comparer(monkeypatch, overview_ok=False)
     as_json(cli)
-    code, out_dir = run_cli(cli, tmp_path, "--llm")
+    code, out_dir = run_cli(cli, tmp_path, ai=True)
     doc = json.loads(next(out_dir.glob("*.json")).read_text(encoding="utf-8"))
     rows = [r for s in doc["sheets"] for r in s["rows"]]
     assert code == 0 and doc["summary"]["problem"] == "Claude declined to answer"
@@ -629,7 +641,7 @@ def test_cheaper_model_compares_and_the_main_model_suggests(cli, tmp_path, monke
                         "LLM_COMPARE_MODEL=gpt-6.2-sol\n")
     as_json(cli)
     try:
-        code, out_dir = run_cli(cli, tmp_path, "--llm")
+        code, out_dir = run_cli(cli, tmp_path, ai=True)
     finally:
         for var in ("LLM_MODEL", "LLM_COMPARE_MODEL"):
             os.environ.pop(var, None)
@@ -643,7 +655,7 @@ def test_cheaper_model_compares_and_the_main_model_suggests(cli, tmp_path, monke
 def test_usage_csv_lists_every_call(cli, tmp_path, monkeypatch):
     import csv
     _fake_comparer(monkeypatch)
-    _, out_dir = run_cli(cli, tmp_path, "--llm")
+    _, out_dir = run_cli(cli, tmp_path, ai=True)
     (usage,) = out_dir.glob("contract_draft_llm_usage_*.csv")
     rows = list(csv.DictReader(usage.open(encoding="utf-8-sig")))
     assert [r["purpose"] for r in rows[:-1]] == ["clause comparison"] * 4 + [
@@ -654,8 +666,9 @@ def test_usage_csv_lists_every_call(cli, tmp_path, monkeypatch):
 def test_llm_without_key_stops_early(cli, tmp_path, capsys):
     import os
     os.environ.pop("ANTHROPIC_API_KEY", None)
-    code, out_dir = run_cli(cli, tmp_path, "--llm")
-    assert code == 1 and "ANTHROPIC_API_KEY is not set" in capsys.readouterr().err
+    code, out_dir = run_cli(cli, tmp_path, ai=True)
+    err = capsys.readouterr().err
+    assert code == 1 and "ANTHROPIC_API_KEY is not set" in err and "--nollm" in err
     _, _, seen = cli
     assert seen == {} and not out_dir.exists()                  # nothing read, nothing written
 
