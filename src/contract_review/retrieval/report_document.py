@@ -209,6 +209,8 @@ SHEET_COLUMNS = [
     {"key": "headings_text", "label": "Headings", "type": "text", "width": 30,
      "hidden": True},
     {"key": "part", "label": "Part", "type": "text", "width": 10, "hidden": True},
+    {"key": "filed_under.section", "label": "Section", "type": "text", "width": 14,
+     "hidden": True},
     {"key": "layout", "label": "Layout", "type": "json", "width": 30, "hidden": True},
     {"key": "matches.0.layout", "label": "Passage layout", "type": "json", "width": 30,
      "hidden": True},
