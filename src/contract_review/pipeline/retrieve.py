@@ -121,6 +121,10 @@ class DraftReview:
     # chunk id -> the draft part's vector (memory only; the master agent stores them in the
     # draft store for the negotiation agent)
     vectors: dict[str, list[float]] = field(default_factory=dict)
+    # the template's fixed sections (1 and 6): copied into the final contract as they are -
+    # not searched, not in the report; kept in the draft store with the other parts
+    fixed: list = field(default_factory=list)
+    routing: str = "contextual"               # how sections were filed: template / contextual
 
     def by_clause(self) -> dict[str | None, list[ClauseMatches]]:
         """Matches grouped by clause number ("4.2" -> its chunks), in document order."""

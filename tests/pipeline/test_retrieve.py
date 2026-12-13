@@ -121,6 +121,16 @@ def texts(hits):
     return [h.chunk.text for h in hits]
 
 
+
+@pytest.fixture(autouse=True)
+def _file_by_meaning(monkeypatch):
+    """These tests cover filing by meaning (SECTION_ROUTING=contextual) with drafts that do
+    not follow the contract template, so no section is fixed."""
+    from contract_review.agents import master_agent
+    from contract_review.pipeline.template import TemplateConfig
+    monkeypatch.setattr(master_agent, "TemplateConfig",
+                        lambda: TemplateConfig(routing="contextual", sections={}))
+
 # ---------- Clause by clause ----------
 
 def test_every_draft_clause_gets_matches_in_document_order(retriever):
