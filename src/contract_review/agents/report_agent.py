@@ -74,9 +74,15 @@ class AIResult:
 class ReportAgent:
     def __init__(self, comparer: ClauseComparer | None = None, *, bands: Bands | None = None,
                  general_below: float = 0.60, instructions_below: float = 0.80,
-                 overview_comparer: ClauseComparer | None = None) -> None:
-        """comparer: None with --nollm - the report then has no AI columns."""
+                 overview_comparer: ClauseComparer | None = None,
+                 tidy_comparer: ClauseComparer | None = None,
+                 score_comparer: ClauseComparer | None = None) -> None:
+        """comparer: None with --nollm - the report then has no AI columns.
+        tidy_comparer, score_comparer: the final contract's smaller models for tidying and
+        scoring (LLM_TIDY_MODEL, LLM_SCORE_MODEL); None = comparer."""
         self.comparer = comparer                                 # clause comparisons
+        self.tidy_comparer = tidy_comparer
+        self.score_comparer = score_comparer
         self.overview_comparer = overview_comparer or comparer   # the last call
         self.bands = bands or Bands()
         self.general_below = general_below
@@ -148,7 +154,8 @@ class ReportAgent:
             raise ValueError("writing the contract needs an AI model for the parts with "
                              "instructions: set LLM_MODEL and its API key in .env")
         workers = self.comparer.config.workers if self.comparer is not None else 1
-        return write_contract(parts, self.comparer, workers)
+        return write_contract(parts, self.comparer, workers, tidy=self.tidy_comparer,
+                              scorer=self.score_comparer)
 
 
 def _summary(result, groups) -> dict:

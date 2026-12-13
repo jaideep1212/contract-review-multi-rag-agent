@@ -386,24 +386,44 @@ def _fail(p: ContractPart, problem: str) -> ContractPart:
     return p
 
 
-def _work(comparer, p: ContractPart) -> ContractPart:
-    if not p.instructions and not needs_tidy(p):
-        return _keep(p)
+WRITE_ATTEMPTS = 2       # a failed write is tried once more (time-outs, rate limits, odd answers)
+
+
+def _write_once(comparer, p: ContractPart) -> str | None:
+    """One attempt: sets p.text (and p.cells); returns why it failed, or None."""
     answer, problem = _ask_write(comparer, p)
     if answer is None:
-        return _fail(p, problem or "no answer")
+        return problem or "no answer"
     if isinstance(answer, TableRowText):
         cells = [" ".join(str(c).split()) for c in answer.cells]
         if len(cells) != len(p.layout["cells"]):
-            return _fail(p, f"the AI returned {len(cells)} cells for a row of "
-                            f"{len(p.layout['cells'])} columns")
+            return (f"the AI returned {len(cells)} cells for a row of "
+                    f"{len(p.layout['cells'])} columns")
         p.cells, p.text = cells, row_text(p.header, cells)
+        return None
+    if not answer.text.strip():
+        return "the answer was empty"
+    p.text = answer.text.strip()
+    return None
+
+
+def _work(comparer, p: ContractPart, tidy=None, scorer=None) -> ContractPart:
+    """comparer writes from instructions; tidy (LLM_TIDY_MODEL) tidies; scorer
+    (LLM_SCORE_MODEL) scores - each falls back to comparer."""
+    from contract_review.retrieval.compare import CUT_OFF
+    if not p.instructions and not needs_tidy(p):
+        return _keep(p)
+    writer = comparer if p.instructions else (tidy or comparer)
+    for attempt in range(1, WRITE_ATTEMPTS + 1):
+        problem = _write_once(writer, p)
+        if problem is None:
+            break
+        if problem.startswith(CUT_OFF):           # ask() already retried with low effort
+            return _fail(p, f"{problem}, also with low reasoning effort")
     else:
-        if not answer.text.strip():
-            return _fail(p, "the answer was empty")
-        p.text = answer.text.strip()
+        return _fail(p, f"{problem} (tried {attempt} times)")
     p.how = "instructed" if p.instructions else "tidied"
-    score, problem = _ask_score(comparer, p)
+    score, problem = _ask_score(scorer or comparer, p)
     if score is None:
         p.confidence, p.reason = None, f"Not scored: {problem}."
     else:
@@ -411,11 +431,12 @@ def _work(comparer, p: ContractPart) -> ContractPart:
     return p
 
 
-def write_contract(parts: list[ContractPart], comparer, workers: int = 4) -> list[ContractPart]:
+def write_contract(parts: list[ContractPart], comparer, workers: int = 4, *, tidy=None,
+                   scorer=None) -> list[ContractPart]:
     """Text and confidence for every part (several at a time). Parts kept from the draft need
-    no AI call."""
+    no AI call. tidy and scorer: smaller models for the simple tasks (None: comparer)."""
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        return list(pool.map(lambda p: _work(comparer, p), parts))
+        return list(pool.map(lambda p: _work(comparer, p, tidy, scorer), parts))
 
 
 # ---------- 4. Writing the results ----------
@@ -425,10 +446,9 @@ def _clean_heading(text: str) -> str:
 
 
 def write_word(parts: list[ContractPart], path: str | Path, *, title: str,
-               source: str) -> Path:
+               source: str = "") -> Path:
     """The final contract: the draft's headings and order, one paragraph per block of text."""
     from docx import Document
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt, RGBColor
 
     doc = Document()
@@ -457,10 +477,7 @@ def write_word(parts: list[ContractPart], path: str | Path, *, title: str,
         section.left_margin = section.right_margin = Pt(72)
         section.top_margin = section.bottom_margin = Pt(72)
 
-    doc.add_paragraph(title, style="Title")
-    sub = doc.add_paragraph(f"Prepared from {source} on {datetime.now():%Y-%m-%d}.")
-    sub.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    sub.runs[0].italic = True
+    doc.add_paragraph(title, style="Title")       # contract text only: no tool notes
 
     current: list[str] = []
     table, table_key = None, None
@@ -480,11 +497,10 @@ def write_word(parts: list[ContractPart], path: str | Path, *, title: str,
                 if table_key is not None:                 # two tables in a row stay apart
                     doc.add_paragraph()
                 table, table_key = _new_table(doc, p.header, len(p.layout["cells"])), p.table
-            _add_row(table, p.cells if p.cells is not None else p.layout["cells"],
-                     failed=p.how == "failed")
+            _add_row(table, p.cells if p.cells is not None else p.layout["cells"])
             continue
         table_key = None
-        _add_text(doc, p.text if p.text else p.draft_text, failed=p.how == "failed")
+        _add_text(doc, p.text if p.text else p.draft_text)
     for table in doc.tables:
         _fit_columns(table, doc.sections[0])
     path = Path(path)
@@ -493,23 +509,19 @@ def write_word(parts: list[ContractPart], path: str | Path, *, title: str,
     return path
 
 
-FAILED_NOTE = " [AI rewrite failed - draft text used; see the workbook]"
 _BULLET = re.compile(r"^\s*(?:[-•▪◦●*–]|\u2022)\s+")
 
 
-def _add_text(doc, text: str, *, failed: bool) -> None:
+def _add_text(doc, text: str) -> None:
     """Text in its own format: one paragraph per line (the parser and the AI keep line
     breaks), bullet lines as list items."""
-    para = None
     for line in (ln.strip() for ln in text.splitlines()):
         if not line:
             continue
         if _BULLET.match(line):
-            para = doc.add_paragraph(_BULLET.sub("", line), style="List Bullet")
+            doc.add_paragraph(_BULLET.sub("", line), style="List Bullet")
         else:
-            para = doc.add_paragraph(line)
-    if failed and para is not None:
-        para.add_run(FAILED_NOTE).italic = True
+            doc.add_paragraph(line)
 
 
 def _new_table(doc, header: list[str] | None, columns: int):
@@ -555,12 +567,10 @@ def _fit_columns(table, section) -> None:
             cell.width = w
 
 
-def _add_row(table, values: list[str], *, failed: bool) -> None:
+def _add_row(table, values: list[str]) -> None:
     cells = table.add_row().cells
     for cell, value in zip(cells, values):
         cell.text = " ".join(str(value or "").split())
-    if failed:
-        cells[-1].paragraphs[0].add_run(FAILED_NOTE).italic = True
 
 
 def update_workbook(path: str | Path, parts: list[ContractPart]) -> Path:
@@ -576,7 +586,10 @@ def update_workbook(path: str | Path, parts: list[ContractPart]) -> Path:
         header = [c.value for c in ws[HEADER_ROW]]
         gcol = header.index(COLUMNS["generated"]) + 1
         ccol = header.index(COLUMNS["confidence"]) + 1
-        g = ws.cell(row=p.row, column=gcol, value=p.text if p.text else "")
+        text = p.text if p.text else ""
+        if p.how == "failed":              # visible to the reviewer, never in the contract
+            text = f"NOT WRITTEN - the draft text is in the contract. {p.reason}"
+        g = ws.cell(row=p.row, column=gcol, value=text)
         c = ws.cell(row=p.row, column=ccol, value=p.confidence)
         for cell in (g, c):
             cell.font = Font(name="Arial", size=10)
@@ -666,16 +679,24 @@ def main(argv: list[str] | None = None) -> int:
         write_usage_csv,
     )
     ai_needed = [p for p in parts if p.instructions or needs_tidy(p)]
-    comparer = None
+    comparer = tidy = scorer = None
     if ai_needed:
         try:
-            comparer = ClauseComparer(LLMConfig.from_env(args.env_file))
+            config = LLMConfig.from_env(args.env_file)
+            comparer = ClauseComparer(config)                       # writes from instructions
+            models = {config.model: comparer}
+            for name in (config.tidy_model, config.score_model):     # one client per model
+                if name and name not in models:
+                    models[name] = ClauseComparer(config.for_task(name))
+            tidy = models[config.tidy_model or config.model]
+            scorer = models[config.score_model or config.model]
         except (CompareError, ValueError) as exc:
             print(f"AI not available: {exc}", file=sys.stderr)
             return 1
-        print(f"The report agent writes {len(ai_needed)} of {len(parts)} part(s) with "
-              f"{comparer.config.model} (the rest are kept from the draft) ...")
-    agent = ReportAgent(comparer)
+        print(f"The report agent writes {len(ai_needed)} of {len(parts)} part(s) - "
+              f"instructions: {comparer.config.model}, tidying: {tidy.config.model}, "
+              f"scoring: {scorer.config.model} (the rest are kept from the draft) ...")
+    agent = ReportAgent(comparer, tidy_comparer=tidy, score_comparer=scorer)
     parts = agent.write_contract(parts)              # the workbook's parts only
 
     stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
@@ -697,6 +718,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Fixed template sections: {fixed} part(s) copied from the draft as they are.")
     if fixed_note:
         print(fixed_note, file=sys.stderr)
+    failed = [p for p in parts if p.how == "failed"]
+    if failed:
+        print(f"\n{len(failed)} part(s) could not be written - the contract has their DRAFT "
+              "text, so their instructions are NOT applied. Run this step again:",
+              file=sys.stderr)
+        for p in failed:
+            print(f"  {p.sheet}, row {p.row}: {p.clause} - {p.reason}", file=sys.stderr)
     if scored:
         low = [p for p in parts if p.confidence is not None and p.confidence < 0.7]
         print(f"Confidence of AI-written parts: lowest {min(scored):.2f}, average "
@@ -704,12 +732,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nFinal contract:    {word.resolve()}")
     print(f"Workbook updated:  {saved.resolve()}")
     if comparer is not None:
-        usage = write_usage_csv(comparer.call_log,
+        used = list({id(c): c for c in (comparer, tidy, scorer)}.values())
+        usage = write_usage_csv([r for c in used for r in c.call_log],
                                 out_dir / f"{stem}_contract_usage_{stamp}.csv")
-        cost = comparer.estimated_cost_usd
-        print(f"AI usage:          {comparer.config.model}, {comparer.calls} call(s), "
-              f"{comparer.input_tokens:,} input / {comparer.output_tokens:,} output tokens"
-              + (f", about ${cost:.2f}" if cost is not None else ""))
+        for c in used:
+            cost = c.estimated_cost_usd
+            print(f"AI usage:          {c.config.model}, {c.calls} call(s), "
+                  f"{c.input_tokens:,} input / {c.output_tokens:,} output tokens"
+                  + (f", about ${cost:.2f}" if cost is not None else ""))
+        costs = [c.estimated_cost_usd for c in used]
+        if len(used) > 1 and None not in costs:
+            print(f"                   about ${sum(costs):.2f} in all")
         print(f"Usage per call:    {usage.resolve()}")
     return 1 if counts["failed"] else 0
 

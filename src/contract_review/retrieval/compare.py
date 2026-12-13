@@ -46,7 +46,9 @@ __all__ = ["Assessment", "CallRecord", "ClauseComparer", "CompareError", "LLMCon
            "STATUS_TEXT", "api_name", "provider_for", "write_usage_csv"]
 
 ENV_NAMES = {"model": "LLM_MODEL", "max_tokens": "LLM_MAX_TOKENS", "workers": "LLM_WORKERS",
-             "reasoning_effort": "LLM_REASONING_EFFORT", "compare_model": "LLM_COMPARE_MODEL"}
+             "reasoning_effort": "LLM_REASONING_EFFORT", "compare_model": "LLM_COMPARE_MODEL",
+             "tidy_model": "LLM_TIDY_MODEL", "score_model": "LLM_SCORE_MODEL"}
+MODEL_SETTINGS = ("model", "compare_model", "tidy_model", "score_model")
 # USD per million tokens (input, output), to estimate the cost of a review. List prices at
 # the time of writing - check the provider's pricing page before relying on them.
 PRICES = {"claude-opus-5-5": (4.0, 20.0), "gpt-6.2-astra": (8.0, 40.0),
@@ -54,6 +56,8 @@ PRICES = {"claude-opus-5-5": (4.0, 20.0), "gpt-6.2-astra": (8.0, 40.0),
 PROVIDERS = {"openai": ("OPENAI_API_KEY", "openai", "gpt"),
              "anthropic": ("ANTHROPIC_API_KEY", "anthropic", "claude")}
 EFFORTS = ("none", "low", "medium", "high", "xhigh")
+CUT_OFF = "the answer was cut off"     # the start of the problem text for a cut-off answer
+RETRY_EFFORT = "low"                   # a cut-off answer is asked again with this effort
 
 
 def provider_for(model: str) -> str:
@@ -92,11 +96,13 @@ class LLMConfig:
     workers: int = 4                # clauses compared at the same time
     reasoning_effort: str | None = None   # OpenAI only; None = the model's default
     compare_model: str | None = None     # clause comparisons; None = the same as model
+    tidy_model: str | None = None        # final contract: tidying text (a small model will do)
+    score_model: str | None = None       # final contract: confidence scores (small model)
 
     def __post_init__(self) -> None:
-        provider_for(self.model)                      # refuses unknown model families
-        if self.compare_model is not None:
-            provider_for(self.compare_model)
+        for name in MODEL_SETTINGS:                   # refuses unknown model families
+            if getattr(self, name) is not None:
+                provider_for(getattr(self, name))
         if self.reasoning_effort is not None and self.reasoning_effort not in EFFORTS:
             raise ValueError(f"reasoning_effort must be one of {', '.join(EFFORTS)}, got "
                              f"{self.reasoning_effort!r}")
@@ -112,6 +118,14 @@ class LLMConfig:
             return self
         return replace(self, model=self.compare_model, compare_model=None)
 
+    def for_task(self, model: str | None) -> LLMConfig:
+        """The same settings with another model (None: this one) - one per task."""
+        from dataclasses import replace
+        if model in (None, self.model):
+            return self
+        return replace(self, model=model, compare_model=None, tidy_model=None,
+                       score_model=None)
+
     @classmethod
     def from_env(cls, env_file: str | Path = ".env") -> LLMConfig:
         from dotenv import load_dotenv
@@ -121,7 +135,7 @@ class LLMConfig:
             raw = (os.environ.get(var) or "").strip()
             if not raw:
                 continue
-            if name in ("model", "reasoning_effort", "compare_model"):
+            if name in (*MODEL_SETTINGS, "reasoning_effort"):
                 values[name] = raw.lower() if name == "reasoning_effort" else raw
             elif raw.isdigit():
                 values[name] = int(raw)
@@ -149,9 +163,11 @@ class CallRecord:
     output_tokens: int
     reasoning_tokens: int        # part of output_tokens used for reasoning (OpenAI reports it)
     cost_usd: float | None       # estimate from list prices; None for an unpriced model
+    effort: str = ""             # the reasoning effort sent ("" = the model's default)
 
 
-USAGE_COLUMNS = ["call", "started", "seconds", "model", "purpose", "item", "status",
+USAGE_COLUMNS = ["call", "started", "seconds", "model", "reasoning_effort", "purpose", "item",
+                 "status",
                  "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens",
                  "total_tokens", "estimated_cost_usd"]
 
@@ -168,12 +184,12 @@ def write_usage_csv(records: Iterable[CallRecord], path: str | Path) -> Path:
         w.writerow(USAGE_COLUMNS)
         for i, r in enumerate(rows, start=1):
             w.writerow([i, r.started.isoformat(timespec="seconds"), f"{r.seconds:.2f}",
-                        r.model, r.purpose, r.item, r.status, r.input_tokens,
+                        r.model, r.effort, r.purpose, r.item, r.status, r.input_tokens,
                         r.cached_input_tokens, r.output_tokens, r.reasoning_tokens,
                         r.input_tokens + r.output_tokens,
                         "" if r.cost_usd is None else f"{r.cost_usd:.6f}"])
         costs = [r.cost_usd for r in rows]
-        w.writerow(["TOTAL", "", f"{sum(r.seconds for r in rows):.2f}", "", "",
+        w.writerow(["TOTAL", "", f"{sum(r.seconds for r in rows):.2f}", "", "", "",
                     f"{len(rows)} call(s)", f"{sum(r.status == 'ok' for r in rows)} ok",
                     sum(r.input_tokens for r in rows),
                     sum(r.cached_input_tokens for r in rows),
@@ -370,15 +386,38 @@ class ClauseComparer:
         return (self.input_tokens * price[0] + self.output_tokens * price[1]) / 1_000_000
 
     def ask(self, system: str, content: str, output_format, *, max_tokens: int | None = None,
-            purpose: str = "", item: str = ""):
+            purpose: str = "", item: str = "", reasoning_effort: str | None = None):
         """One structured call to the model: (parsed answer, None) or (None, why it failed).
-        Shared by the clause comparison and the final report (report.py). Every call is
-        recorded in call_log (purpose and item say what it was for)."""
+        Shared by every step that uses the AI. Every call is recorded in call_log (purpose
+        and item say what it was for).
+
+        A cut-off answer - the hidden reasoning used up LLM_MAX_TOKENS before the answer was
+        written - is asked once more with low reasoning effort (OpenAI), so the limit can
+        stay where it is: the answers themselves are short."""
+        effort = reasoning_effort or self.config.reasoning_effort
+        parsed, problem = self._ask_once(system, content, output_format, max_tokens, purpose,
+                                         item, effort)
+        if problem and problem.startswith(CUT_OFF) and self._can_lower(effort):
+            parsed, problem = self._ask_once(system, content, output_format, max_tokens,
+                                             purpose, f"{item} (retry, {RETRY_EFFORT} effort)",
+                                             RETRY_EFFORT)
+        return parsed, problem
+
+    def _can_lower(self, effort: str | None) -> bool:
+        """Only OpenAI takes an effort; 'none' and 'low' cannot be lowered to low."""
+        return self.provider == "openai" and effort not in ("none", RETRY_EFFORT)
+
+    def _ask_once(self, system, content, output_format, max_tokens, purpose, item, effort):
         limit = max_tokens or self.config.max_tokens
         started, t0 = datetime.now(), time.perf_counter()
-        call = self._call_openai if self.provider == "openai" else self._call_anthropic
-        parsed, problem, response = call(system, content, output_format, limit)
-        self._record(response, started, time.perf_counter() - t0, purpose, item, problem)
+        if self.provider == "openai":
+            parsed, problem, response = self._call_openai(system, content, output_format, limit,
+                                                          effort)
+        else:
+            parsed, problem, response = self._call_anthropic(system, content, output_format,
+                                                             limit)
+        self._record(response, started, time.perf_counter() - t0, purpose, item, problem,
+                     effort if self.provider == "openai" else "")
         return parsed, problem
 
     def _call_anthropic(self, system: str, content: str, output_format, limit: int):
@@ -392,19 +431,21 @@ class ClauseComparer:
         if stop == "refusal":
             return None, "the model declined to answer", response
         if stop == "max_tokens":
-            return None, "the answer was cut off: raise LLM_MAX_TOKENS", response
+            return None, f"{CUT_OFF} (LLM_MAX_TOKENS reached)", response
         parsed = getattr(response, "parsed_output", None)
         if parsed is None:
             return None, "the answer did not have the expected structure", response
         return parsed, None, response
 
-    def _call_openai(self, system: str, content: str, output_format, limit: int):
+    def _call_openai(self, system: str, content: str, output_format, limit: int,
+                     effort: str | None = None):
         kwargs = {"model": self.config.model, "instructions": system,
                   "input": [{"role": "user", "content": content}],
                   "text_format": output_format, "max_output_tokens": limit,
                   "store": False}                       # confidential: do not keep the response
-        if self.config.reasoning_effort:
-            kwargs["reasoning"] = {"effort": self.config.reasoning_effort}
+        effort = effort or self.config.reasoning_effort
+        if effort:
+            kwargs["reasoning"] = {"effort": effort}
         try:
             response = self._client.responses.parse(**kwargs)
         except Exception as exc:                        # network, rate limit, bad key ...
@@ -412,7 +453,8 @@ class ClauseComparer:
         if getattr(response, "status", None) == "incomplete":
             reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
             if reason == "max_output_tokens":
-                return None, "the answer was cut off: raise LLM_MAX_TOKENS", response
+                return None, (f"{CUT_OFF}: its reasoning and answer reached LLM_MAX_TOKENS"
+                              ), response
             return None, f"the answer was incomplete ({reason or 'no reason given'})", response
         for out in getattr(response, "output", None) or []:
             for part in getattr(out, "content", None) or []:
@@ -440,7 +482,7 @@ class ClauseComparer:
         return Assessment("unavailable", reason, model=self.config.model)
 
     def _record(self, response, started: datetime, seconds: float, purpose: str, item: str,
-                problem: str | None) -> None:
+                problem: str | None, effort: str | None = "") -> None:
         usage = getattr(response, "usage", None) if response is not None else None
 
         def num(obj, *names):
@@ -464,4 +506,4 @@ class ClauseComparer:
                 started=started, seconds=seconds, model=self.config.model, purpose=purpose,
                 item=item, status="ok" if problem is None else problem, input_tokens=inp,
                 cached_input_tokens=cached, output_tokens=out, reasoning_tokens=reasoning,
-                cost_usd=cost))
+                cost_usd=cost, effort=effort or ""))

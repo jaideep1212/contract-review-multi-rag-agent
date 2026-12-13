@@ -225,21 +225,41 @@ def test_full_run_writes_word_workbook_and_usage(tmp_path, fake, capsys):
     assert "3 rewritten as instructed, 1 tidied, 1 kept unchanged, 0 failed" in screen
 
 
-def test_a_failed_part_keeps_the_draft_text_and_says_so(tmp_path, monkeypatch):
+def test_a_failed_part_keeps_the_draft_text_and_says_so_outside_the_contract(
+        tmp_path, monkeypatch, capsys):
     from contract_review.retrieval import compare as compare_module
-    monkeypatch.setattr(compare_module, "ClauseComparer",
-                        lambda config=None, **kw: FakeComparer(fail={"P2"}))
+    fake = FakeComparer(fail={"P2"})
+    monkeypatch.setattr(compare_module, "ClauseComparer", lambda config=None, **kw: fake)
     path = workbook(tmp_path, ALL)
     assert run(path, tmp_path) == 1                                 # finished, but not clean
+    assert sum(item.startswith("P2") for _, item in fake.asked) == 2   # tried twice
     (word,) = tmp_path.glob("*.docx")
     texts = [p.text for p in Document(word).paragraphs]
-    assert ("The Supplier shall respond to P1 incidents within two hours. [AI rewrite failed - "
-            "draft text used; see the workbook]") in texts
+    assert "The Supplier shall respond to P1 incidents within two hours." in texts
+    assert not any("AI rewrite" in t or "Prepared from" in t for t in texts)  # contract only
     ws = load_workbook(path)["Service"]
     header = [c.value for c in ws[4]]
     c = header.index("Confidence score") + 1
+    g = header.index("Generated text") + 1
     assert ws.cell(row=5, column=c).value is None
     assert "Not written: the model declined to answer" in ws.cell(row=5, column=c).comment.text
+    assert ws.cell(row=5, column=g).value.startswith("NOT WRITTEN - the draft text is in")
+    err = capsys.readouterr().err
+    assert "1 part(s) could not be written" in err and "instructions are NOT applied" in err
+    assert "Service, row 5: Clause 4.2 - Service Levels" in err
+
+
+def test_a_failed_write_is_tried_once_more(tmp_path):
+    class Flaky(RowComparer):
+        def ask(self, system, content, fmt, **kw):
+            self.n = getattr(self, "n", 0) + 1
+            if fmt is fc.TableRowText and self.n == 1:
+                return None, "the API call failed (Timeout)"
+            return super().ask(system, content, fmt, **kw)
+    comparer = Flaky(["2", "Quality", "Same."])
+    parts = fc.write_contract(read_workbook(table_workbook(tmp_path, {"P3": "x", "P6": "y"})),
+                              comparer, workers=1)
+    assert parts[2].how == "instructed" and parts[2].cells == ["2", "Quality", "Same."]
 
 
 def test_open_workbook_gets_a_copy(tmp_path, fake, monkeypatch):
@@ -403,10 +423,10 @@ def test_wrong_number_of_cells_fails_and_keeps_the_draft_row(tmp_path):
     parts = fc.write_contract(read_workbook(table_workbook(tmp_path, {"P3": "x", "P6": "y"})),
                               comparer, workers=1)
     p3 = parts[2]
-    assert p3.how == "failed" and "3 columns" in p3.reason
+    assert p3.how == "failed" and "3 columns (tried 2 times)" in p3.reason
     doc = Document(fc.write_word(parts, tmp_path / "c.docx", title="T", source="t"))
     row3 = [c.text for c in doc.tables[0].rows[2].cells]
-    assert row3[:2] == SCHEDULES[1][:2] and "AI rewrite failed" in row3[2]
+    assert row3 == SCHEDULES[1]                              # the draft row, no note
 
 
 # ---------- The template: fixed sections 1 and 6 from the draft store ----------
@@ -517,3 +537,61 @@ def test_unknown_review_stops_the_run(tmp_path, fake, monkeypatch, capsys):
 def test_the_ai_is_told_to_keep_the_numbering():
     assert "Keep the draft's numbering exactly" in fc.WRITE_SYSTEM
     assert "never changed" in fc.TIDY_SYSTEM
+
+
+# ---------- Smaller models for the simple tasks; cut-off answers ----------
+
+class Named(FakeComparer):
+    def __init__(self, model):
+        super().__init__()
+        self.config = SimpleNamespace(model=model, workers=2, max_tokens=8000)
+
+
+def test_tidy_and_score_go_to_their_own_models(tmp_path):
+    writer, small = Named("gpt-6.2-astra"), Named("gpt-6.2-sol")
+    parts = fc.write_contract(read_workbook(workbook(tmp_path, ALL)), writer, workers=1,
+                              tidy=small, scorer=small)
+    purposes = {"writer": sorted({p for p, _ in writer.asked}),
+                "small": sorted({p for p, _ in small.asked})}
+    assert purposes == {"writer": ["write clause"],
+                        "small": ["score clause", "tidy clause"]}
+    assert {p.how for p in parts} >= {"instructed", "tidied", "kept"}
+
+
+def test_a_cut_off_write_is_not_asked_a_third_time(tmp_path):
+    class CutOff(FakeComparer):
+        def ask(self, system, content, fmt, **kw):
+            self.asked.append((kw.get("purpose"), kw.get("item")))
+            if fmt is ContractText and "two hours" in content:
+                return None, "the answer was cut off: its reasoning and answer reached the limit"
+            return super().ask(system, content, fmt, **kw)
+    comparer = CutOff()
+    parts = fc.write_contract(read_workbook(workbook(tmp_path, ALL)), comparer, workers=1)
+    p2 = next(p for p in parts if p.id == "P2")
+    assert p2.how == "failed" and p2.reason.endswith(
+        "also with low reasoning effort. The draft text is used.")
+    assert sum(item.startswith("P2") for _, item in comparer.asked) == 1   # ask() retried
+
+
+def test_command_line_uses_a_model_per_task(tmp_path, monkeypatch, capsys):
+    from contract_review.retrieval import compare as compare_module
+    made = {}
+
+    def factory(config=None, **kw):
+        made[config.model] = Named(config.model)
+        made[config.model].config = config
+        return made[config.model]
+    monkeypatch.setattr(compare_module, "ClauseComparer", factory)
+    env = tmp_path / "test.env"
+    env.write_text("LLM_MODEL=gpt-6.2-astra\nLLM_TIDY_MODEL=gpt-6.2-sol\n"
+                   "LLM_SCORE_MODEL=gpt-6.2-sol\n")
+    for var in ("LLM_TIDY_MODEL", "LLM_SCORE_MODEL"):
+        os.environ.pop(var, None)
+    path = workbook(tmp_path, ALL)
+    assert fc.main([str(path), "--env-file", str(env), "--out-dir", str(tmp_path)]) == 0
+    assert sorted(made) == ["gpt-6.2-astra", "gpt-6.2-sol"]              # one client each
+    out = capsys.readouterr().out
+    assert "instructions: gpt-6.2-astra, tidying: gpt-6.2-sol, scoring: gpt-6.2-sol" in out
+    (usage,) = tmp_path.glob("*_contract_usage_*.csv")
+    rows = list(csv.DictReader(usage.open(encoding="utf-8-sig")))
+    assert {r["model"] for r in rows[:-1]} == {"gpt-6.2-astra", "gpt-6.2-sol"}

@@ -178,7 +178,7 @@ def test_no_passages_means_no_api_call():
 
 @pytest.mark.parametrize(("response", "reason"), [
     (reply(answer(), stop="refusal"), "the model declined to answer"),
-    (reply(None, stop="max_tokens"), "raise LLM_MAX_TOKENS"),
+    (reply(None, stop="max_tokens"), "cut off (LLM_MAX_TOKENS reached)"),
     (reply(None), "expected structure"),
     (ConnectionError("network down"), "the API call failed (ConnectionError: network down)"),
 ])
@@ -274,7 +274,7 @@ def test_openai_answer_is_checked_like_claudes():
 @pytest.mark.parametrize("response, reason", [
     (openai_reply(answer(), refusal=True), "the model declined to answer"),
     (openai_reply(None, status="incomplete", reason="max_output_tokens"),
-     "raise LLM_MAX_TOKENS"),
+     "cut off: its reasoning and answer reached LLM_MAX_TOKENS"),
     (openai_reply(None, status="incomplete", reason="content_filter"),
      "the answer was incomplete (content_filter)"),
     (openai_reply(None), "expected structure"),
@@ -324,6 +324,73 @@ def test_every_call_is_recorded_with_its_tokens(tmp_path):
     assert [r["call"] for r in rows] == ["1", "2", "TOTAL"]
     assert rows[0]["total_tokens"] == "1900" and rows[0]["model"] == "gpt-6.2-astra"
     assert rows[-1]["status"] == "1 ok" and rows[-1]["input_tokens"] == "1500"
+
+
+class Sequence(FakeOpenAI):
+    """Answers one response after the other."""
+    def parse(self, **kw):
+        self.requests.append(kw)
+        return self.response.pop(0)
+
+
+def test_cut_off_answer_is_asked_again_with_low_effort(tmp_path):
+    import csv
+
+    from contract_review.retrieval.compare import write_usage_csv
+    client = Sequence([openai_reply(None, status="incomplete", reason="max_output_tokens",
+                                    tokens=(900, 8000)),
+                       openai_reply(answer(), tokens=(900, 700))])
+    c = ClauseComparer(LLMConfig(model="gpt-6.2-astra", reasoning_effort="high"),
+                       client=client)
+    assert c.assess(MATCH).status != "unavailable"              # the retry answered
+    assert [r.get("reasoning") for r in client.requests] == [{"effort": "high"},
+                                                            {"effort": "low"}]
+    assert [r["max_output_tokens"] for r in client.requests] == [8000, 8000]   # same limit
+    first, retry = c.call_log
+    assert first.status.startswith("the answer was cut off") and first.effort == "high"
+    assert (retry.status, retry.effort) == ("ok", "low") and "(retry, low effort)" in retry.item
+    rows = list(csv.DictReader(write_usage_csv(c.call_log, tmp_path / "u.csv")
+                               .open(encoding="utf-8-sig")))
+    assert [r["reasoning_effort"] for r in rows] == ["high", "low", ""]
+
+
+def test_no_second_retry_and_no_retry_at_low_effort():
+    cut = openai_reply(None, status="incomplete", reason="max_output_tokens")
+    c, client = gpt(cut)
+    assert c.assess(MATCH).status == "unavailable" and len(client.requests) == 2
+    c, client = gpt(cut, reasoning_effort="low")
+    c.assess(MATCH)
+    assert len(client.requests) == 1                           # already low: nothing to lower
+
+
+def test_claude_takes_no_effort_so_is_not_retried():
+    client = FakeClient(reply(None, stop="max_tokens"))
+    c = ClauseComparer(LLMConfig(), client=client)
+    c.assess(MATCH)
+    assert len(client.requests) == 1 and c.call_log[0].effort == ""
+
+
+def test_a_model_per_task():
+    cfg = LLMConfig(model="gpt-6.2-astra", tidy_model="gpt-6.2-sol", score_model="gpt-6.2-sol",
+                    reasoning_effort="medium")
+    tidy = cfg.for_task(cfg.tidy_model)
+    assert (tidy.model, tidy.reasoning_effort, tidy.max_tokens) == ("gpt-6.2-sol", "medium",
+                                                                    8000)
+    assert cfg.for_task(None) is cfg and cfg.for_task("gpt-6.2-astra") is cfg
+    with pytest.raises(ValueError):
+        LLMConfig(model="gpt-6.2-astra", tidy_model="llama-4")
+
+
+def test_task_models_from_env(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    for var in ("LLM_MODEL", "LLM_TIDY_MODEL", "LLM_SCORE_MODEL"):
+        os.environ.pop(var, None)
+    env = tmp_path / "t.env"
+    env.write_text("LLM_MODEL=gpt-6.2-astra\nLLM_TIDY_MODEL=gpt-6.2-sol\n"
+                   "LLM_SCORE_MODEL=gpt-6.2-sol\n")
+    cfg = LLMConfig.from_env(env)
+    assert (cfg.tidy_model, cfg.score_model) == ("gpt-6.2-sol", "gpt-6.2-sol")
 
 
 def test_overview_call_goes_through_openai_too():
