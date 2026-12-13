@@ -96,6 +96,16 @@ def master(setup, classify=CLASSIFY, **config):
                        classify_config=classify)
 
 
+
+@pytest.fixture(autouse=True)
+def _file_by_meaning(monkeypatch):
+    """These tests cover filing by meaning (SECTION_ROUTING=contextual) with drafts that do
+    not follow the contract template, so no section is fixed."""
+    from contract_review.agents import master_agent
+    from contract_review.pipeline.template import TemplateConfig
+    monkeypatch.setattr(master_agent, "TemplateConfig",
+                        lambda: TemplateConfig(routing="contextual", sections={}))
+
 # ---------- Keyword search ----------
 
 def test_bm25_prefers_rare_matching_words():
