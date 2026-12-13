@@ -127,7 +127,8 @@ class SectionAgent:
     def _hits(self, e: EmbeddedChunk, exclude_contract_id, candidates) -> list[SearchHit]:
         cfg = self.config
         pool = max(cfg.prefetch, cfg.top_k)
-        if candidates is not None:                      # the master already searched
+        if candidates is not None and e.chunk.metadata.chunk_id in candidates:
+            # the master already searched the whole knowledge base for this part
             dense = [h for h in candidates.get(e.chunk.metadata.chunk_id, [])
                      if h.chunk.metadata.section == self.section][:pool]
         else:
