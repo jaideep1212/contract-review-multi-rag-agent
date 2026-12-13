@@ -361,3 +361,38 @@ def test_final_word_contract_is_parsed_like_the_draft(tmp_path):
     assert "Severity: P1; Response: 1 hour" in texts
     assert not any("Prepared from" in t or t == "Final contract" for t in texts)
     assert parts[0].headings[-1] == "4.2 Service levels"
+
+
+# ---------- Fixed template sections (1 and 6): listed, not scored ----------
+
+SIGN = "6 Schedules > 6.2 Execution"
+WITH_FIXED = [*DRAFT, dpart(9, SIGN, "Signed for and on behalf of the parties.",
+                            vec(0, 0, 0.2, 1), "fixed")]
+
+
+def test_edits_in_fixed_sections_are_listed_not_scored_and_not_sent_to_the_llm():
+    final = [fpart(i, p.clause_key, p.text, p.vector) for i, p in enumerate(WITH_FIXED)]
+    final[-1].text = "Signed for and on behalf of the parties in Aarhus."
+    comparer = FakeComparer()
+    agent = NegotiationAgent(comparer, NegotiationConfig(workers=1))
+    result = agent.assess(WITH_FIXED, final)
+    sign = by_clause(result)["Clause 6.2 Execution"]
+    assert (sign.verdict, sign.decided_by, sign.weight) == ("changed", "not scored", 0.0)
+    assert result.score == 100 and comparer.asked == []
+    assert result.fixed_edits == [sign] and "fixed" not in result.by_section
+    doc = na.build_document(result, review=REVIEW, final_file="f.docx", model="m",
+                            config=agent.config)
+    summary = {r["item"]: r["value"] for r in doc["sheets"][0]["rows"]}
+    assert summary["Fixed sections 1 and 6 (not scored)"] == \
+        "edited: Clause 6.2 Execution (changed)"
+    row = next(r for r in doc["sheets"][1]["rows"] if r["clause"] == "Clause 6.2 Execution")
+    assert row["section_name"] == "Fixed section (not scored)"
+
+
+def test_a_deleted_fixed_section_is_listed_not_scored():
+    final = [fpart(i, p.clause_key, p.text, p.vector) for i, p in enumerate(DRAFT)]
+    result = NegotiationAgent(FakeComparer(), NegotiationConfig(workers=1)).assess(
+        WITH_FIXED, final)
+    sign = by_clause(result)["Clause 6.2 Execution"]
+    assert (sign.verdict, sign.decided_by) == ("deleted", "not scored")
+    assert result.score == 100
