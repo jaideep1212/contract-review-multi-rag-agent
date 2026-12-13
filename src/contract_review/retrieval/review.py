@@ -108,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     from contract_review.pipeline.classify import ClassifyConfig
     from contract_review.pipeline.embed import EmbedConfig, Embedder
     from contract_review.pipeline.retrieve import RetrieveConfig
+    from contract_review.pipeline.template import TemplateConfig
     from contract_review.pipeline.vector_store import VectorStore, VectorStoreConfig
 
     config = RetrieveConfig.from_env(args.env_file)
@@ -117,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
         config = replace(config, min_score=args.min_score)
     bands = Bands.from_env(args.env_file)
     classify_config = ClassifyConfig.from_env(args.env_file)
+    try:
+        template = TemplateConfig.from_env(args.env_file)       # SECTION_ROUTING, TEMPLATE_*
+    except ValueError as exc:
+        parser.error(str(exc))
     only = Section(args.section) if args.section else None
 
     comparer = overview_comparer = None
@@ -139,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         master = MasterAgent(store, embedder, config=config,
                              chunk_config=ChunkConfig.from_env(args.env_file),
-                             classify_config=classify_config)
+                             classify_config=classify_config, template=template)
         review = master.review_draft(draft, contract_id=args.contract_id)
 
     _utf8_stdout()
@@ -165,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                        args.env_file)
 
     print(f"Review of {review.source_file}")
+    print(f"  {_filing_sentence(review, template)}")
     for s, ms in _teams(review, only):
         print(f"  {TEAM_NAMES[s]}: {_team_sentence(ms, bands)}")
     label = {"excel": "Report (Excel):", "json": "Report (JSON):"}[fmt]
@@ -176,6 +182,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"AI usage:          {ai.usage}")
         print(f"Usage per call:    {paths['usage'].resolve()}")
     return 0
+
+
+def _filing_sentence(review, template) -> str:
+    how = ("Sections filed by the contract template's headings"
+           if template.routing == "template" else "Sections filed by meaning (contextual)")
+    numbers = template.fixed_numbers
+    if not numbers:
+        return how + "."
+    heads = " and ".join(", ".join(numbers).rsplit(", ", 1))
+    return (f"{how}; heading{'s' if len(numbers) > 1 else ''} {heads} copied into the final "
+            f"contract as {'they are' if len(numbers) > 1 else 'it is'} "
+            f"({len(review.fixed)} part(s), not in the report).")
 
 
 def _remember(master, review, doc, embedder, draft: Path, review_id: str, report: Path,

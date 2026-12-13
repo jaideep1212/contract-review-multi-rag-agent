@@ -144,7 +144,24 @@ def test_one_clause_one_section(review):
     service = [m for m in review.matches if m.draft.metadata.clause_id == "4.2"]
     assert len(service) == 2 and {m.draft.metadata.section for m in service} == {Section.SERVICE}
     assert {m.draft.metadata.classification_method.value for m in review.matches} == {
+        "clause_number_rule"}                           # filed by the template's heading
+
+
+@pytest.fixture
+def contextual(tmp_path):
+    from contract_review.pipeline.template import TemplateConfig
+    fill(tmp_path / "q")
+    embedder = Embedder(EmbedConfig(), model=BagOfWords())
+    with VectorStore(VectorStoreConfig(path=tmp_path / "q"), model_name=embedder.model_name,
+                     dimension=DIM) as store:
+        yield Retriever(store, embedder, template=TemplateConfig(routing="contextual")
+                        ).review_document(DRAFT)
+
+
+def test_contextual_routing_files_by_meaning(contextual):
+    assert {m.draft.metadata.classification_method.value for m in contextual.matches} == {
         "semantic_similarity"}
+    assert contextual.routing == "contextual"
 
 
 # ---------- The report document (JSON) ----------
@@ -196,8 +213,16 @@ def test_every_sheet_has_the_seven_columns_plus_hidden_ids(review):
             "input_text", "output_text", "output_number")
 
 
-def test_parts_below_the_limit_go_to_no_close_match(review):
+def test_template_part_without_support_goes_to_no_close_match(review):
     sheet = _sheet(_doc(review), "No close match")
+    pvc = next(r for r in sheet["rows"] if "PVC" in r["draft_text"])
+    assert pvc["filed_under"]["section"] == "sustainability"           # heading 5
+    assert pvc["filed_under"]["confidence"] == 1.0
+    assert pvc["why_here"] == "Nothing similar in its team's documents."
+
+
+def test_parts_below_the_limit_go_to_no_close_match(contextual):
+    sheet = _sheet(_doc(contextual), "No close match")
     pvc = next(r for r in sheet["rows"] if "PVC" in r["draft_text"])
     assert pvc["filed_under"]["section"] == "general"
     assert pvc["why_here"].startswith("No team reached 0.60 confidence")
@@ -323,7 +348,8 @@ def cli(tmp_path, monkeypatch, clean_env):
     from contract_review.pipeline import parse as parse_module
 
     for var in ("VECTOR_STORE_PATH", "VECTOR_COLLECTION", "RETRIEVE_TOP_K", "EMBED_CACHE_DIR",
-                "DRAFT_STORE_PATH", "DRAFT_COLLECTION", "DRAFT_STORE_ENABLED"):
+                "DRAFT_STORE_PATH", "DRAFT_COLLECTION", "DRAFT_STORE_ENABLED",
+                "SECTION_ROUTING", "TEMPLATE_SECTIONS"):
         os.environ.pop(var, None)
     fill(tmp_path / "cli_q")
     monkeypatch.setattr(embed_module.Embedder, "_model", lambda self: BagOfWords())
@@ -437,6 +463,30 @@ def test_review_keeps_the_draft_vectors_for_the_negotiation_agent(cli, tmp_path,
                                                  r["clause"])
         assert len(p.vector) == store.dimension
     assert f"(review id {doc['review_id']})" in capsys.readouterr().out
+
+
+def test_fixed_template_sections_are_kept_out_of_the_report_but_stored(cli, tmp_path,
+                                                                       monkeypatch, capsys):
+    from contract_review.pipeline import parse as parse_module
+    framed = doc("contract_draft", DocType.CONTRACT_DRAFT, [
+        ("This Agreement follows the Vestas template.", ["1 Front Matter"],
+         ElementType.TEXT, None),
+        *[(e.text, e.heading_path, e.element_type, e.table) for e in DRAFT.elements],
+        ("Signed for and on behalf of the parties.", ["6 Signatures", "6.2 Execution"],
+         ElementType.TEXT, None)])
+    monkeypatch.setattr(parse_module, "parse", lambda *a, **kw: framed)
+    as_json(cli)
+    code, out_dir = run_cli(cli, tmp_path)
+    report = json.loads(next(out_dir.iterdir()).read_text(encoding="utf-8"))
+    texts = [r["draft_text"] for s in report["sheets"] for r in s["rows"]]
+    assert code == 0 and not any("template" in t or "Signed" in t for t in texts)
+    screen = capsys.readouterr().out
+    assert "headings 1 and 6 copied into the final contract as they are (2 part(s)" in screen
+    with _draft_store(tmp_path) as store:
+        _, parts = store.load_review(report["review_id"])
+    assert [p.part_id for p in parts if p.fixed] == ["F1", "F2"]
+    assert parts[0].part_id == "F1" and parts[-1].part_id == "F2"      # draft order
+    assert parts[-1].clause == "Clause 6.2 - Execution"
 
 
 def test_draft_store_can_be_switched_off(cli, tmp_path):
