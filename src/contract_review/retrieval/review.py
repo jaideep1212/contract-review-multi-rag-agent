@@ -96,7 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         fmt = report_format(args.env_file)
     except ValueError as exc:
         parser.error(str(exc))
-    paths = output_paths(draft, Path(args.out_dir), fmt=fmt)
+    from contract_review.pipeline.draft_store import new_review_id
+    now = datetime.now()
+    paths = output_paths(draft, Path(args.out_dir), now, fmt=fmt)
+    review_id = new_review_id(draft, now)          # links the report and the stored vectors
 
     from dataclasses import replace
 
@@ -156,17 +159,41 @@ def main(argv: list[str] | None = None) -> int:
             else [comparer, overview_comparer]
         write_usage_csv([r for c in comparers for r in c.call_log], paths["usage"])
     doc = agent.document(review, ai, only=only)          # the report, first as JSON
+    doc["review_id"] = review_id
     agent.save(doc, paths["report"], fmt)
+    stored = _remember(master, review, doc, embedder, draft, review_id, paths["report"],
+                       args.env_file)
 
     print(f"Review of {review.source_file}")
     for s, ms in _teams(review, only):
         print(f"  {TEAM_NAMES[s]}: {_team_sentence(ms, bands)}")
     label = {"excel": "Report (Excel):", "json": "Report (JSON):"}[fmt]
     print(f"\n{label:<19}{paths['report'].resolve()}")
+    if stored:
+        print(f"Draft vectors:     {stored} (review id {review_id}) - kept for the "
+              "negotiation agent")
     if ai is not None:
         print(f"AI usage:          {ai.usage}")
         print(f"Usage per call:    {paths['usage'].resolve()}")
     return 0
+
+
+def _remember(master, review, doc, embedder, draft: Path, review_id: str, report: Path,
+              env_file) -> str | None:
+    """The master agent keeps the draft's vectors in the draft store (DRAFT_STORE_PATH) for
+    the negotiation agent. A store that cannot be opened does not stop the review."""
+    from contract_review.pipeline.draft_store import DraftStore, DraftStoreConfig, StoreError
+    config = DraftStoreConfig.from_env(env_file)
+    if not config.enabled:
+        return None
+    try:
+        with DraftStore.for_embedder(config, embedder) as store:
+            n = master.remember_draft(review, doc, store, review_id=review_id,
+                                      draft_path=draft, report_file=report.name)
+    except StoreError as exc:
+        print(f"Draft vectors not kept: {exc}", file=sys.stderr)
+        return None
+    return f"{n} part(s) in {config.path}"
 
 
 def _utf8_stdout() -> None:

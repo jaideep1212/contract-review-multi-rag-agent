@@ -188,9 +188,9 @@ def test_every_sheet_has_the_seven_columns_plus_hidden_ids(review):
         assert [c["label"] for c in cols] == [
             "Clause", "Draft text", "Closest knowledge-base passage", "Similarity score",
             "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part",
-            "Layout", "Passage layout"]
+            "Section", "Layout", "Passage layout"]
         assert [c["label"] for c in cols if c.get("hidden")] == [
-            "Id", "Headings", "Part", "Layout", "Passage layout"]
+            "Id", "Headings", "Part", "Section", "Layout", "Passage layout"]
         kinds = {c["label"]: c["type"] for c in cols}
         assert (kinds["Instructions"], kinds["Generated text"], kinds["Confidence score"]) == (
             "input_text", "output_text", "output_number")
@@ -261,8 +261,8 @@ def test_workbook_follows_the_document(review, tmp_path):
     assert header == [
         "Clause", "Draft text", "Closest knowledge-base passage", "Similarity score",
         "Instructions", "Generated text", "Confidence score", "Id", "Headings", "Part",
-        "Layout", "Passage layout"]
-    assert [ws.column_dimensions[x].hidden for x in "HIJKL"] == [True] * 5
+        "Section", "Layout", "Passage layout"]
+    assert [ws.column_dimensions[x].hidden for x in "HIJKLM"] == [True] * 6
     first = next(r for r in rows if "P1 incidents" in r["Draft text"])
     assert first["Similarity score"] >= 0.70 and first["Instructions"] is None
     assert first["Id"].startswith("P") and first["Headings"] == \
@@ -322,7 +322,8 @@ def cli(tmp_path, monkeypatch, clean_env):
     from contract_review.pipeline import embed as embed_module
     from contract_review.pipeline import parse as parse_module
 
-    for var in ("VECTOR_STORE_PATH", "VECTOR_COLLECTION", "RETRIEVE_TOP_K", "EMBED_CACHE_DIR"):
+    for var in ("VECTOR_STORE_PATH", "VECTOR_COLLECTION", "RETRIEVE_TOP_K", "EMBED_CACHE_DIR",
+                "DRAFT_STORE_PATH", "DRAFT_COLLECTION", "DRAFT_STORE_ENABLED"):
         os.environ.pop(var, None)
     fill(tmp_path / "cli_q")
     monkeypatch.setattr(embed_module.Embedder, "_model", lambda self: BagOfWords())
@@ -333,7 +334,8 @@ def cli(tmp_path, monkeypatch, clean_env):
         return DRAFT
     monkeypatch.setattr(parse_module, "parse", fake_parse)
     settings = tmp_path / "test.env"
-    settings.write_text(f"VECTOR_STORE_PATH={tmp_path / 'cli_q'}\nRETRIEVE_TOP_K=2\n")
+    settings.write_text(f"VECTOR_STORE_PATH={tmp_path / 'cli_q'}\nRETRIEVE_TOP_K=2\n"
+                        f"DRAFT_STORE_PATH={tmp_path / 'drafts_q'}\n")
     draft = tmp_path / "contract_draft.pdf"
     draft.write_bytes(b"%PDF-1.4")
     return draft, settings, seen
@@ -407,6 +409,41 @@ def test_empty_knowledge_base_is_explained(cli, tmp_path, capsys):
     empty.write_text(f"VECTOR_STORE_PATH={tmp_path / 'nothing_here'}\n")
     assert main([str(draft), "--env-file", str(empty), "--out-dir", str(tmp_path)]) == 1
     assert "knowledge base is empty" in capsys.readouterr().err
+
+
+def _draft_store(tmp_path):
+    from contract_review.pipeline.draft_store import DraftStore, DraftStoreConfig
+    from contract_review.pipeline.embed import EmbedConfig, Embedder
+    return DraftStore.for_embedder(DraftStoreConfig(path=tmp_path / "drafts_q"),
+                                   Embedder(EmbedConfig()))
+
+
+def test_review_keeps_the_draft_vectors_for_the_negotiation_agent(cli, tmp_path, capsys):
+    as_json(cli)
+    code, out_dir = run_cli(cli, tmp_path)
+    doc = json.loads(next(out_dir.iterdir()).read_text(encoding="utf-8"))
+    assert code == 0 and doc["review_id"].startswith("contract_draft_2")
+    rows = {r["id"]: r for s in doc["sheets"] for r in s["rows"]}
+    with _draft_store(tmp_path) as store:
+        (info,) = store.reviews()
+        assert info.review_id == doc["review_id"] and info.draft_file == "contract_draft.pdf"
+        assert info.report_file.startswith("contract_draft_report_")
+        assert len(info.draft_sha256) == 64
+        _, parts = store.load_review(info.review_id)
+    assert [p.part_id for p in parts] == list(rows)                 # every part, in order
+    for p in parts:
+        r = rows[p.part_id]
+        assert (p.text, p.section, p.clause) == (r["draft_text"], r["filed_under"]["section"],
+                                                 r["clause"])
+        assert len(p.vector) == store.dimension
+    assert f"(review id {doc['review_id']})" in capsys.readouterr().out
+
+
+def test_draft_store_can_be_switched_off(cli, tmp_path):
+    _, settings, _ = cli
+    settings.write_text(settings.read_text() + "DRAFT_STORE_ENABLED=false\n")
+    code, _ = run_cli(cli, tmp_path)
+    assert code == 0 and not (tmp_path / "drafts_q").exists()
 
 
 def test_missing_draft(cli):
