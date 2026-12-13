@@ -43,6 +43,13 @@ def env_flag(name: str) -> bool:
     return value in ("1", "true", "yes")
 
 
+@pytest.fixture(autouse=True)
+def _draft_store_in_tmp(tmp_path, monkeypatch):
+    """A review stores the draft's vectors (DRAFT_STORE_PATH): never in the project folder
+    during tests. A test's own settings file can still choose a folder after popping it."""
+    monkeypatch.setenv("DRAFT_STORE_PATH", str(tmp_path / "draft_store"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "opt_in(flag, reason): run only when the flag is 1 in "
                                        ".env (RUN_HIRES, RUN_EMBED, RUN_LLM)")
