@@ -1,11 +1,15 @@
 """master_agent.py - the orchestrator of a draft review.
 
     draft ─► MasterAgent
-               1. parse, chunk, embed (memory only - drafts are never stored)
-               2. ONE similarity search per draft part over the whole knowledge base; its
-                  result classifies every clause by meaning (classify.py) - a team, or
-                  General below CLASSIFY_GENERAL_BELOW confidence - and is kept as the
-                  agents' candidates
+               1. parse, chunk, embed (memory only)
+               2. file every part by the contract template (template.py): heading 2 Legal,
+                  3 Manufacturing, 4 Service, 5 Sustainability; headings 1 and 6 are fixed -
+                  set aside, copied into the final contract as they are.
+                  SECTION_ROUTING=contextual instead files sections 2-5 by meaning: ONE
+                  similarity search per part over the whole knowledge base classifies every
+                  clause (classify.py) - a team, or General below CLASSIFY_GENERAL_BELOW
+                  confidence - and is kept as the agents' candidates. Parts without a known
+                  heading number are always filed by meaning
                3. hand each team's clauses, with their candidates, to its section agent -
                   all four in parallel; each adds keyword search (no second vector search)
                   General clauses go to all four agents, and the master itself searches
@@ -41,6 +45,9 @@ from contract_review.pipeline.retrieve import (
     DraftReview,
     RetrieveConfig,
 )
+from contract_review.pipeline.template import TemplateConfig
+from contract_review.pipeline.template import decisions as template_decisions
+from contract_review.pipeline.template import split as template_split
 from contract_review.pipeline.vector_store import SearchHit, VectorStore
 
 from .section_agent import AgentRun, SectionAgent
@@ -55,7 +62,8 @@ class MasterAgent:
     def __init__(self, store: VectorStore, embedder: Embedder, *,
                  config: RetrieveConfig | None = None,
                  chunk_config: ChunkConfig | None = None, parse_config=None,
-                 classify_config: ClassifyConfig | None = None) -> None:
+                 classify_config: ClassifyConfig | None = None,
+                 template: TemplateConfig | None = None) -> None:
         if store.model_name != embedder.model_name:
             raise ValueError(f"store was built with {store.model_name}, embedder uses "
                              f"{embedder.model_name}")
@@ -64,6 +72,7 @@ class MasterAgent:
         self.config = config or RetrieveConfig()
         self.chunk_config = chunk_config or ChunkConfig()
         self.parse_config = parse_config
+        self.template = template or TemplateConfig()
         self.classifier = SectionClassifier(store, classify_config, self.config.doc_types)
         self.agents = {s: SectionAgent(s, store, self.config) for s in TEAM_SECTIONS}
         self._cache: OrderedDict[str, DraftReview] = OrderedDict()
@@ -101,8 +110,16 @@ class MasterAgent:
         timings["chunk_and_embed"] = round(time.perf_counter() - t, 3)
 
         t = time.perf_counter()
-        embedded, sections, candidates = self.classifier.classify(
-            embedded, exclude_contract_id=exclude_contract_id, with_candidates=True)
+        fixed, routed, by_meaning = template_split(embedded, self.template)
+        sections, candidates = template_decisions(routed), None
+        if by_meaning:                                  # contextual: one search per part
+            by_meaning, found, candidates = self.classifier.classify(
+                by_meaning, exclude_contract_id=exclude_contract_id, with_candidates=True)
+            sections += found
+        filed = {e.chunk.metadata.chunk_id: e for e in [*routed, *by_meaning]}
+        reviewed = [filed[e.chunk.metadata.chunk_id] for e in embedded
+                    if e.chunk.metadata.chunk_id in filed]               # document order
+        embedded_all, embedded = embedded, reviewed
         timings["search_and_classify"] = round(time.perf_counter() - t, 3)
 
         t = time.perf_counter()
@@ -114,7 +131,9 @@ class MasterAgent:
                              agent_runs=runs, timings=timings,
                              section_best=_section_best(matches, candidates),
                              vectors={e.chunk.metadata.chunk_id: list(e.vector)
-                                      for e in embedded})
+                                      for e in embedded_all},
+                             fixed=[e.chunk for e in fixed],
+                             routing=self.template.routing)
         if self.config.cache_size:
             self._cache[key] = review
             while len(self._cache) > self.config.cache_size:
@@ -133,7 +152,7 @@ class MasterAgent:
             file_sha256,
             parts_from_report,
         )
-        parts = parts_from_report(report, review.vectors)
+        parts = parts_from_report(report, review.vectors, fixed=review.fixed)
         info = ReviewInfo(review_id=review_id, draft_file=Path(draft_path).name,
                           draft_sha256=file_sha256(draft_path), report_file=report_file,
                           created=datetime.now().isoformat(timespec="seconds"),
