@@ -577,15 +577,38 @@ def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeyp
     assert "about $0.04" in screen and "Usage per call:" in screen
 
 
-def test_llm_keeps_the_seven_columns_in_excel(cli, tmp_path, monkeypatch):
+def test_llm_shows_the_ai_verdict_and_suggestion_in_excel(cli, tmp_path, monkeypatch):
     from openpyxl import load_workbook
     _fake_comparer(monkeypatch)
     _, out_dir = run_cli(cli, tmp_path, "--llm")
     (xlsx,) = out_dir.glob("*_report_*.xlsx")
-    header, rows = _rows(load_workbook(xlsx)["Service"])
-    assert header[:7] == ["Clause", "Draft text", "Closest knowledge-base passage",
-                          "Similarity score", "Instructions", "Generated text",
-                          "Confidence score"]
+    ws = load_workbook(xlsx)["Service"]
+    header, rows = _rows(ws)
+    assert header[:10] == ["Clause", "Draft text", "Closest knowledge-base passage",
+                           "Similarity score", "AI verdict", "AI explanation",
+                           "AI suggestion", "Instructions", "Generated text",
+                           "Confidence score"]                 # read before instructing
+    first = rows[0]
+    assert first["AI verdict"] in ("Consistent", "Not covered")
+    assert first["AI suggestion"].startswith("Use the knowledge-base wording. Reason for P")
+    assert "AI verdict, explanation and suggestion" in ws["A3"].value
+    (rule_range,) = [str(r.sqref) for r in ws.conditional_formatting]
+    assert rule_range.startswith("H5")                   # red "required" moved with Instructions
+
+
+def test_without_llm_there_are_no_ai_columns(cli, tmp_path):
+    from openpyxl import load_workbook
+    _, out_dir = run_cli(cli, tmp_path)
+    header, _ = _rows(load_workbook(next(out_dir.glob("*.xlsx")))["Service"])
+    assert not any(h.startswith("AI ") for h in header if h)
+
+
+def test_suggestion_names_another_team():
+    from contract_review.retrieval.report_document import suggestion_text
+    assert suggestion_text("draft_contract", "service", "legal", "Fine as it is.") == \
+        "Keep the draft wording. Fine as it is. Belongs to Service."
+    assert suggestion_text("knowledge_base", "legal", "legal", "Cap differs.") == \
+        "Use the knowledge-base wording. Cap differs."
 
 
 def test_report_survives_a_failed_last_call(cli, tmp_path, monkeypatch):

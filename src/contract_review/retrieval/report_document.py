@@ -232,8 +232,33 @@ def layout(meta) -> dict | None:
             "cells": list(meta.table_cells)}
 
 
-def _columns() -> list[dict]:
-    return [dict(c) for c in SHEET_COLUMNS]
+# The AI's results per part (--llm), shown to the reviewer next to the similarity score so
+# they can be read before the Instructions are written. Only in a report made with --llm.
+AI_COLUMNS = [
+    {"key": "ai.verdict_label", "label": "AI verdict", "type": "label", "width": 14},
+    {"key": "ai.explanation", "label": "AI explanation", "type": "text", "width": 55},
+    {"key": "ai_suggestion.text", "label": "AI suggestion", "type": "text", "width": 45},
+]
+
+
+def _columns(with_ai: bool = False) -> list[dict]:
+    cols = [dict(c) for c in SHEET_COLUMNS]
+    if with_ai:
+        at = next(i for i, c in enumerate(cols) if c["key"] == "matches.0.score") + 1
+        cols[at:at] = [dict(c) for c in AI_COLUMNS]
+    return cols
+
+
+def suggestion_text(use: str, section: str, filed: str | None, reason: str) -> str:
+    """'Use the knowledge-base wording. <reason>' (+ the team, if another than the sheet's)."""
+    text = ("Use the knowledge-base wording. " if use == "knowledge_base"
+            else "Keep the draft wording. ") + reason.strip()
+    if filed and section != filed:
+        try:
+            text += f" Belongs to {TEAM_NAMES[Section(section)]}."
+        except ValueError:
+            pass
+    return text
 
 
 def _match(hit, bands: Bands, rank: int) -> dict:
@@ -302,7 +327,9 @@ def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
                                f"below {bands.close:.2f}.")
     a = (advice or {}).get(meta.chunk_id)
     if a is not None:
-        row["ai_suggestion"] = {"use": a.use, "section": a.section, "reason": a.reason}
+        row["ai_suggestion"] = {"use": a.use, "section": a.section, "reason": a.reason,
+                                "text": suggestion_text(a.use, a.section, filed.value,
+                                                        a.reason)}
     return row
 
 
@@ -317,6 +344,7 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
     bands = bands or Bands()
     ids = part_ids(review)
     where_to = placement(review, bands.close)
+    with_ai = assessments is not None or advice is not None      # --llm: AI columns
     decisions = {cid: d for d in getattr(review, "sections", []) for cid in d.chunk_ids}
     sheets = []
     for s in TEAM_SECTIONS:
@@ -328,7 +356,7 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
         sheets.append({"id": s.value, "name": _team(s), "kind": "team",
                        "title": f"{TEAM_NAMES[s]} - draft parts and their closest "
                                 f"{TEAM_NAMES[s]} passage",
-                       "columns": _columns(),
+                       "columns": _columns(with_ai),
                        "rows": rows})
     rows = []
     for m in review.matches:
@@ -341,7 +369,7 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
     sheets.append({"id": "no_close_match", "name": NO_MATCH_SHEET, "kind": "no_close_match",
                    "title": f"Draft parts with no close match (best similarity below "
                             f"{bands.close:.2f}) or no certain team",
-                   "columns": _columns(),
+                   "columns": _columns(with_ai),
                    "rows": rows})
 
     return {
