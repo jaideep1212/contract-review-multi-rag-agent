@@ -112,12 +112,34 @@ class MasterAgent:
         review = DraftReview(doc_id=doc.doc_id, source_file=doc.source_file, run_id=run_id,
                              matches=matches, warnings=list(doc.warnings), sections=sections,
                              agent_runs=runs, timings=timings,
-                             section_best=_section_best(matches, candidates))
+                             section_best=_section_best(matches, candidates),
+                             vectors={e.chunk.metadata.chunk_id: list(e.vector)
+                                      for e in embedded})
         if self.config.cache_size:
             self._cache[key] = review
             while len(self._cache) > self.config.cache_size:
                 self._cache.popitem(last=False)                  # forget the oldest
         return review
+
+    def remember_draft(self, review: DraftReview, report: dict, draft_store, *,
+                       review_id: str, draft_path: str | Path, report_file: str) -> int:
+        """Keep the reviewed draft's parts and vectors in the draft store (a second Qdrant
+        folder), so the negotiation agent can compare the final contract with them later.
+        The parts carry the ids, clauses and sections of the review report."""
+        from datetime import datetime
+
+        from contract_review.pipeline.draft_store import (
+            ReviewInfo,
+            file_sha256,
+            parts_from_report,
+        )
+        parts = parts_from_report(report, review.vectors)
+        info = ReviewInfo(review_id=review_id, draft_file=Path(draft_path).name,
+                          draft_sha256=file_sha256(draft_path), report_file=report_file,
+                          created=datetime.now().isoformat(timespec="seconds"),
+                          embedding_model=self.embedder.model_name,
+                          dimension=self.embedder.dimension, parts=len(parts))
+        return draft_store.save_review(info, parts)
 
     def search_chunks(self, chunks: Iterable[Chunk], *,
                       exclude_contract_id: str | None = None) -> list[ClauseMatches]:
