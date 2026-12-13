@@ -9,6 +9,8 @@
 
 The score follows the case: the more clauses with proposed changes, the lower the score, and
 changes in service terms weigh most (NEGOTIATION_WEIGHT_* in .env; Service 2.0 by default).
+The template's fixed sections (1 front matter, 6 schedules and signatures) are copied from the
+draft: an edit there is listed in the report, but not scored and not sent to the LLM.
 
 What is compared: the FINAL contract with the ORIGINAL draft - the counterparty sees every
 difference from their draft as a proposed change, written by the AI or typed by the reviewer.
@@ -56,6 +58,16 @@ DEFAULT_WEIGHTS = {Section.SERVICE: 2.0, Section.LEGAL: 1.0, Section.MANUFACTURI
 SECTION_NAMES = {Section.LEGAL: "Legal", Section.MANUFACTURING: "Manufacturing",
                  Section.SERVICE: "Service", Section.SUSTAINABILITY: "Sustainability",
                  Section.GENERAL: "General"}
+FIXED = "fixed"                        # template sections 1 and 6: listed, not scored
+
+
+def section_name(section: str) -> str:
+    if section == FIXED:
+        return "Fixed section (not scored)"
+    try:
+        return SECTION_NAMES[Section(section)]
+    except ValueError:
+        return section
 HEADING_BONUS = 0.05                   # same heading on both sides: a small push, not a rule
 NEIGHBOURS = 5                         # draft parts that vote on an added clause's section
 GENERAL_BELOW = 0.50                   # an added clause this far from every draft part
@@ -80,6 +92,8 @@ class NegotiationConfig:
             raise ValueError("NEGOTIATION_WEIGHT_* must not be negative")
 
     def weight(self, section: str) -> float:
+        if section == FIXED:
+            return 0.0
         try:
             return float(self.weights.get(Section(section), 1.0))
         except ValueError:
@@ -137,12 +151,17 @@ class ClauseResult:
     similarity: float | None
     change: str
     reason: str
-    decided_by: str                     # identical text / LLM / no match / LLM failed
-    draft_parts: list[str]
+    decided_by: str                     # identical text / LLM / no match / LLM failed /
+    draft_parts: list[str]              # not scored
 
     @property
     def is_change(self) -> bool:
-        return self.verdict != "unchanged"
+        """A proposed change that counts in the score (fixed sections never count)."""
+        return self.verdict != "unchanged" and self.section != FIXED
+
+    @property
+    def edited_fixed(self) -> bool:
+        return self.section == FIXED and self.verdict != "unchanged"
 
 
 @dataclass
@@ -152,6 +171,11 @@ class NegotiationResult:
     total_weight: float
     clauses: list[ClauseResult]
     by_section: dict[str, dict]         # section -> clauses, changed, weight
+
+    @property
+    def fixed_edits(self) -> list[ClauseResult]:
+        """Edits in the template's fixed sections: mentioned, not scored."""
+        return [r for r in self.clauses if r.edited_fixed]
 
 
 class ClauseVerdict(BaseModel):
@@ -335,17 +359,25 @@ class NegotiationAgent:
                               decided_by="identical text",
                               draft_parts=[d.part_id for d in p.draft])
         if not p.final:
-            result.verdict, result.decided_by = "deleted", "no match"
+            result.verdict = "deleted"
+            result.decided_by = "not scored" if p.section == FIXED else "no match"
             result.change = "The clause is not in the final contract."
             result.reason = "No text of the final contract comes close to it in meaning."
             return result
         if not p.draft:
-            result.verdict, result.decided_by = "added", "no match"
+            result.verdict = "added"
+            result.decided_by = "not scored" if p.section == FIXED else "no match"
             result.change = "A clause the draft does not have."
             result.reason = "No clause of the draft comes close to it in meaning."
             return result
         if _norm(draft_text) == _norm(final_text):
             result.reason = "Same text as the draft."
+            return result
+        if p.section == FIXED:                     # mentioned, not judged, not scored
+            result.verdict, result.decided_by = "changed", "not scored"
+            result.change = "Edited in the final contract."
+            result.reason = ("A fixed section of the template (copied from the draft): the "
+                             "edit is listed, not scored.")
             return result
         content = (f"CLAUSE: {p.clause}\n\nDRAFT (counterparty):\n{draft_text}\n\n"
                    f"FINAL (Vestas):\n{final_text}")
@@ -447,7 +479,7 @@ def build_document(result: NegotiationResult, *, review, final_file: str, model:
     rows = []
     for r in result.clauses:
         rows.append({"clause": r.clause, "section": r.section,
-                     "section_name": SECTION_NAMES.get(Section(r.section), r.section),
+                     "section_name": section_name(r.section),
                      "weight": r.weight, "verdict": r.verdict,
                      "verdict_name": VERDICT_NAMES[r.verdict], "change": r.change,
                      "draft_text": r.draft_text, "final_text": r.final_text,
@@ -469,6 +501,10 @@ def build_document(result: NegotiationResult, *, review, final_file: str, model:
     for s, v in result.by_section.items():
         summary.append({"item": f"{SECTION_NAMES[Section(s)]} (weight {v['weight']:g})",
                         "value": f"{v['changed']} of {v['clauses']} clause(s) changed"})
+    edits = result.fixed_edits
+    summary.append({"item": "Fixed sections 1 and 6 (not scored)",
+                    "value": ("edited: " + "; ".join(f"{r.clause} ({r.verdict})" for r in edits))
+                    if edits else "unchanged"})
     summary += [{"item": "Final contract", "value": final_file},
                 {"item": "Draft", "value": f"{review.draft_file} (review {review.review_id})"},
                 {"item": "Judged by", "value": model or "-"}]
@@ -608,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
     for s, v in result.by_section.items():
         print(f"  {SECTION_NAMES[Section(s)]:<15} {v['changed']} of {v['clauses']} clause(s) "
               f"changed (weight {v['weight']:g})")
+    for r in result.fixed_edits:
+        print(f"  Note: {r.clause} was {r.verdict} in a fixed section (not scored).")
     failed = sum(r.decided_by == "LLM failed" for r in result.clauses)
     if failed:
         print(f"  {failed} clause(s) could not be judged and count as changed - check them.")
