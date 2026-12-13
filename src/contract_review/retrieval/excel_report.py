@@ -52,6 +52,8 @@ def write_workbook(doc: dict, path: str | Path) -> Path:
     limit = settings.get("close_match_limit", 0.70)
     required = settings.get("instructions_required_below")
     wb = Workbook()
+    if doc.get("review_id"):            # links the workbook to the draft store (sections 1, 6)
+        wb.properties.identifier = str(doc["review_id"])
     wb.remove(wb.active)
     for sheet in doc["sheets"]:
         ws = wb.create_sheet(sheet["name"][:31])
