@@ -118,6 +118,9 @@ class DraftReview:
     # chunk id -> {team section: its most similar passage}: how close each draft part comes
     # to every team, not only to the one it was filed under (the Excel "no close match" sheet)
     section_best: dict[str, dict] = field(default_factory=dict)
+    # chunk id -> the draft part's vector (memory only; the master agent stores them in the
+    # draft store for the negotiation agent)
+    vectors: dict[str, list[float]] = field(default_factory=dict)
 
     def by_clause(self) -> dict[str | None, list[ClauseMatches]]:
         """Matches grouped by clause number ("4.2" -> its chunks), in document order."""
