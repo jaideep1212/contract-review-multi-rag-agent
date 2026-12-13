@@ -87,8 +87,9 @@ class ContractPart:
     cells: list[str] | None = None        # a table row's new cells
     confidence: float | None = None
     reason: str = ""
-    how: str = ""                 # kept / tidied / instructed / failed
+    how: str = ""                 # kept / tidied / instructed / failed / fixed
     notes: list[str] = field(default_factory=list)
+    position: int | None = None   # place in the draft (from the draft store)
 
     @property
     def order(self) -> int:
@@ -121,6 +122,54 @@ def _layout(value) -> dict | None:
         return None                                   # broken by hand: read as text
     return {"table": str(data.get("table") or ""), "header": header,
             "cells": [str(c or "") for c in data["cells"]]}
+
+
+def review_id_of(path: str | Path) -> str | None:
+    """The review a workbook belongs to: stored in the workbook's properties by the review;
+    for an older workbook taken from its name ('<draft>_report_<time>' -> '<draft>_<time>')."""
+    from openpyxl import load_workbook
+    try:
+        wb = load_workbook(path, read_only=True)
+        found = (wb.properties.identifier or "").strip()
+        wb.close()
+    except Exception:                                   # unreadable: read_workbook says why
+        found = ""
+    if found:
+        return found
+    m = re.match(r"^(.*)_report_(\d{8}-\d{6})", Path(path).stem)
+    return f"{m.group(1)}_{m.group(2)}" if m else None
+
+
+class TemplateError(RuntimeError):
+    """The final contract cannot follow the draft's template. The message says why."""
+
+
+def template_parts(parts: list[ContractPart], review_id: str, store) -> list[ContractPart]:
+    """The draft's fixed template sections (1 and 6, from the draft store) merged with the
+    workbook's parts, everything in the draft's order.
+
+    The template check: every reviewed part of the draft must still be in the workbook - a
+    deleted row would silently drop a clause from the contract."""
+    _, stored = store.load_review(review_id)
+    in_book = {p.id for p in parts}
+    lost = [s for s in stored if not s.fixed and s.part_id not in in_book]
+    if lost:
+        listed = "; ".join(f"{s.part_id} {s.clause}" for s in lost[:10])
+        raise TemplateError(f"{len(lost)} part(s) of the draft are missing from the workbook "
+                            f"(rows deleted?): {listed}. Restore them, or run the review again")
+    position = {s.part_id: s.position for s in stored}
+    for p in parts:
+        p.position = position.get(p.id)
+    fixed = [ContractPart(id=s.part_id, sheet="", row=0, clause=s.clause, draft_text=s.text,
+                          passage="", score=None, instructions="", headings=list(s.headings),
+                          part=s.element_type,
+                          layout=s.layout if s.layout and s.layout.get("cells") else None,
+                          text=s.text, how="fixed", position=s.position,
+                          reason="A fixed section of the template: copied as it is.")
+             for s in stored if s.fixed]
+    last = max(position.values(), default=0)
+    return sorted([*parts, *fixed],
+                  key=lambda p: (p.position if p.position is not None else last + p.order))
 
 
 def read_workbook(path: str | Path) -> list[ContractPart]:
@@ -210,7 +259,10 @@ instructions.
 headings, no clause number.
 - Keep the draft's format: a list stays a list (one item per line, starting with "- "), \
 paragraphs stay paragraphs (separated by an empty line). Content taken from the knowledge-base \
-passage is fitted into this format."""
+passage is fitted into this format.
+- Keep the draft's numbering exactly: item numbers such as (a), (b), i., ii., 1., 2. stay as \
+they are - never renumber, merge, add or drop numbered items unless the instructions say so. \
+The contract follows a fixed template."""
 
 WRITE_ROW_SYSTEM = """\
 You draft a commercial contract for a reviewer at Vestas. The part you get is ONE ROW OF A \
@@ -234,6 +286,7 @@ Rewrite it as clean, readable contract text:
 - Do not add, remove or change any meaning. Do not summarise.
 - Keep its format: a list stays a list (one item per line, starting with "- "), paragraphs \
 stay paragraphs. A table row without its table becomes one clear sentence.
+- Keep every number exactly: item numbers such as (a), (b), i., 1. are never changed.
 Return only the text."""
 
 SCORE_SYSTEM = """\
@@ -554,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
                                                     "Instructions filled in")
     parser.add_argument("--out-dir", type=Path, help="folder for the contract (default: the "
                                                      "workbook's folder)")
+    parser.add_argument("--review-id", help="the review whose draft gives the fixed template "
+                                            "sections (default: the one the workbook names)")
     parser.add_argument("--env-file", default=".env", help="settings file (default: .env)")
     args = parser.parse_args(argv)
     if not args.workbook.is_file():
@@ -582,6 +637,27 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
         return 1
 
+    from contract_review.pipeline.draft_store import DraftStore, DraftStoreConfig, StoreError
+    store_config = DraftStoreConfig.from_env(args.env_file)
+    fixed_note = None
+    if store_config.enabled:                    # sections 1 and 6 and the template check
+        review_id = args.review_id or review_id_of(args.workbook)
+        if not review_id:
+            print("Not started: cannot tell which review the workbook belongs to - pass "
+                  "--review-id (see python -m contract_review.agents.negotiation_agent "
+                  "--list-reviews)", file=sys.stderr)
+            return 1
+        try:
+            with DraftStore.reader(store_config) as store:
+                merged = template_parts(parts, review_id, store)
+        except (StoreError, TemplateError) as exc:
+            print(f"Not started: {exc}", file=sys.stderr)
+            return 1
+    else:
+        merged = parts
+        fixed_note = ("DRAFT_STORE_ENABLED=false: the template's fixed sections (1 and 6) "
+                      "are not in the final contract.")
+
     from contract_review.agents.report_agent import ReportAgent
     from contract_review.retrieval.compare import (
         ClauseComparer,
@@ -600,12 +676,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"The report agent writes {len(ai_needed)} of {len(parts)} part(s) with "
               f"{comparer.config.model} (the rest are kept from the draft) ...")
     agent = ReportAgent(comparer)
-    parts = agent.write_contract(parts)
+    parts = agent.write_contract(parts)              # the workbook's parts only
 
     stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
     out_dir = args.out_dir or args.workbook.parent
     stem = _stem(args.workbook)
-    word = write_word(parts, out_dir / f"{stem}_final_contract_{stamp}.docx",
+    word = write_word(merged, out_dir / f"{stem}_final_contract_{stamp}.docx",
                       title="Final contract", source=f"{stem} (review workbook "
                                                     f"{args.workbook.name})")
     saved = update_workbook(args.workbook, parts)
@@ -616,6 +692,11 @@ def main(argv: list[str] | None = None) -> int:
               and p.confidence is not None]
     print(f"Parts: {counts['instructed']} rewritten as instructed, {counts['tidied']} tidied, "
           f"{counts['kept']} kept unchanged, {counts['failed']} failed.")
+    fixed = sum(p.how == "fixed" for p in merged)
+    if fixed:
+        print(f"Fixed template sections: {fixed} part(s) copied from the draft as they are.")
+    if fixed_note:
+        print(fixed_note, file=sys.stderr)
     if scored:
         low = [p for p in parts if p.confidence is not None and p.confidence < 0.7]
         print(f"Confidence of AI-written parts: lowest {min(scored):.2f}, average "

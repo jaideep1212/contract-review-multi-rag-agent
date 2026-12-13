@@ -118,8 +118,9 @@ class FakeComparer:
 def own_environment(monkeypatch):
     """Settings files load into os.environ: keep each test's values to itself."""
     monkeypatch.setattr(os, "environ", dict(os.environ))
-    for var in ("INSTRUCTIONS_REQUIRED_BELOW", "LLM_MODEL"):
+    for var in ("INSTRUCTIONS_REQUIRED_BELOW", "LLM_MODEL", "DRAFT_STORE_ENABLED"):
         os.environ.pop(var, None)
+    os.environ["DRAFT_STORE_ENABLED"] = "false"   # the tests below with a store switch it on
 
 
 @pytest.fixture
@@ -407,3 +408,113 @@ def test_wrong_number_of_cells_fails_and_keeps_the_draft_row(tmp_path):
     doc = Document(fc.write_word(parts, tmp_path / "c.docx", title="T", source="t"))
     row3 = [c.text for c in doc.tables[0].rows[2].cells]
     assert row3[:2] == SCHEDULES[1][:2] and "AI rewrite failed" in row3[2]
+
+
+# ---------- The template: fixed sections 1 and 6 from the draft store ----------
+
+def _stored_review(tmp_path, review_id, *, lose=()):
+    """The draft store as the review leaves it: the workbook's parts (P) and the fixed
+    template sections (F), each at its place in the draft."""
+    from contract_review.pipeline.draft_store import (
+        DraftPart,
+        DraftStore,
+        DraftStoreConfig,
+        ReviewInfo,
+    )
+    config = DraftStoreConfig(path=tmp_path / "drafts")
+    head = ["1 Front Matter and Interpretive Principles"]
+    six = ["6 Schedules, Signatures and Public Drafting Basis", "6.2 Execution"]
+    schedules = ["6 Schedules, Signatures and Public Drafting Basis", "6.1 Schedules"]
+    fixed = [DraftPart("F1", "f1", "Clause 1", "1", "fixed", head, "text",
+                       "This Agreement follows the Vestas template.", position=0),
+             DraftPart("F2", "f2", "Clause 6.1", "6.1", "fixed", schedules, "table_row",
+                       "Schedule: 1; Document: Product description",
+                       {"kind": "table_row", "table": "d:9", "header": ["Schedule", "Document"],
+                        "cells": ["1", "Product description"]}, position=90),
+             DraftPart("F3", "f3", "Clause 6.2", "6.2", "fixed", six, "text",
+                       "Signed for and on behalf of the parties.", position=91)]
+    reviewed = [DraftPart(f"P{i}", f"p{i}", "c", "k", "legal", [], "text", "x",
+                          position=10 + i) for i in range(1, 6) if f"P{i}" not in lose]
+    info = ReviewInfo(review_id=review_id, draft_file="contract_draft.pdf", draft_sha256="0",
+                      report_file="r.xlsx", created="2026-12-13T08:00:00",
+                      embedding_model="m", dimension=2)
+    with DraftStore(config, model_name="m", dimension=2) as store:
+        store.save_review(info, [_with_vector(p) for p in [*fixed, *reviewed]])
+    return config
+
+
+def _with_vector(p):
+    p.vector = [1.0, 0.0]
+    return p
+
+
+def with_store(tmp_path, monkeypatch):
+    env = tmp_path / "test.env"
+    env.write_text(f"LLM_MODEL=gpt-6.2-astra\nDRAFT_STORE_PATH={tmp_path / 'drafts'}\n")
+    for var in ("DRAFT_STORE_ENABLED", "DRAFT_STORE_PATH", "DRAFT_COLLECTION"):
+        os.environ.pop(var, None)
+    return env
+
+
+def test_fixed_sections_come_from_the_draft_store_in_the_drafts_order(tmp_path, fake,
+                                                                       monkeypatch):
+    path = workbook(tmp_path, ALL)
+    _stored_review(tmp_path, "contract_draft_20261209-091500")      # from the file name
+    with_store(tmp_path, monkeypatch)
+    assert run(path, tmp_path) == 0
+    (word,) = tmp_path.glob("contract_draft_final_contract_*.docx")
+    doc = Document(word)
+    texts = [p.text for p in doc.paragraphs]
+    first = texts.index("1 Front Matter and Interpretive Principles")
+    assert first < texts.index("2 Legal Terms")                      # section 1 first
+    assert texts.index("This Agreement follows the Vestas template.") == first + 1
+    assert texts.index("6.2 Execution") > texts.index("4 Service Terms")     # 6 last
+    assert texts[-1] == "Signed for and on behalf of the parties."
+    grids = [[[c.text for c in r.cells] for r in t.rows] for t in doc.tables]
+    assert [["Schedule", "Document"], ["1", "Product description"]] in grids
+    from openpyxl import load_workbook
+    wb = load_workbook(path)                                          # 1 and 6 not in it
+    assert not any("Vestas template" in str(c.value or "") for ws in wb.worksheets
+                   for row in ws.iter_rows() for c in row)
+
+
+def test_review_id_stored_in_the_workbook_wins_over_the_file_name(tmp_path):
+    from contract_review.retrieval.excel_report import write_workbook
+    doc = {**DOC, "review_id": "contract_draft_20261213-070000"}
+    path = write_workbook(doc, tmp_path / "renamed.xlsx")
+    assert fc.review_id_of(path) == "contract_draft_20261213-070000"
+    plain = write_workbook(DOC, tmp_path / "contract_draft_report_20261209-091500.xlsx")
+    assert fc.review_id_of(plain) == "contract_draft_20261209-091500"
+    assert fc.review_id_of(write_workbook(DOC, tmp_path / "x.xlsx")) is None
+
+
+def test_a_deleted_workbook_row_stops_the_run(tmp_path, fake, monkeypatch, capsys):
+    path = workbook(tmp_path, ALL)
+    from openpyxl import load_workbook
+    wb = load_workbook(path)
+    ws = wb["Legal"]
+    header = [c.value for c in ws[4]]
+    for r in range(ws.max_row, 4, -1):
+        if ws.cell(row=r, column=header.index("Id") + 1).value == "P1":
+            ws.delete_rows(r)
+    wb.save(path)
+    _stored_review(tmp_path, "contract_draft_20261209-091500")
+    with_store(tmp_path, monkeypatch)
+    assert run(path, tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "Not started: 1 part(s) of the draft are missing from the workbook" in err
+    assert "P1" in err and not fake                                   # no AI started
+
+
+def test_unknown_review_stops_the_run(tmp_path, fake, monkeypatch, capsys):
+    path = workbook(tmp_path, ALL)
+    _stored_review(tmp_path, "another_review")
+    with_store(tmp_path, monkeypatch)
+    assert run(path, tmp_path) == 1
+    assert "no review 'contract_draft_20261209-091500'" in capsys.readouterr().err
+    assert run(path, tmp_path, "--review-id", "another_review") == 0
+
+
+def test_the_ai_is_told_to_keep_the_numbering():
+    assert "Keep the draft's numbering exactly" in fc.WRITE_SYSTEM
+    assert "never changed" in fc.TIDY_SYSTEM
