@@ -56,7 +56,7 @@ def write_workbook(doc: dict, path: str | Path) -> Path:
     for sheet in doc["sheets"]:
         ws = wb.create_sheet(sheet["name"][:31])
         cols = sheet["columns"]
-        _start(ws, sheet["title"], cols, limit, required)
+        _start(ws, sheet["title"], cols, limit, required, sheet.get("legend"))
         _fill(ws, sheet["rows"], cols, labels, required)
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
@@ -90,11 +90,14 @@ def _clip(text: str) -> str:
     return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT - 1] + "…"
 
 
-def _start(ws, title: str, cols: list[dict], limit: float, required: float | None) -> None:
+def _start(ws, title: str, cols: list[dict], limit: float, required: float | None,
+           legend: list[str] | None = None) -> None:
     ws["A1"] = title
     ws["A1"].font = Font(name=FONT, bold=True, size=13)
     keys = {c["key"] for c in cols}
-    if "reviewer.instructions" in keys:
+    if legend:                                      # the sheet brings its own two lines
+        ws["A2"], ws["A3"] = (list(legend) + ["", ""])[:2]
+    elif "reviewer.instructions" in keys:
         ws["A2"] = ("Instructions (yellow): tell the report agent how to change the clause. "
                     + (f"Required where the similarity score is below {required:.2f} (red "
                        "while empty); " if required is not None else "")
@@ -103,9 +106,10 @@ def _start(ws, title: str, cols: list[dict], limit: float, required: float | Non
     else:
         ws["A2"] = ("Yellow columns are for the reviewer. Every other column comes from the "
                     "review.")
-    ws["A3"] = (f"Similarity score: how close the passage is in meaning (1.00 = the same "
-                f"text). {limit:.2f} or more is a close match. A high score does not mean "
-                "the numbers, deadlines and limits are the same - compare them.")
+    if not legend:
+        ws["A3"] = (f"Similarity score: how close the passage is in meaning (1.00 = the "
+                    f"same text). {limit:.2f} or more is a close match. A high score does not "
+                    "mean the numbers, deadlines and limits are the same - compare them.")
     for cell in ("A2", "A3"):
         ws[cell].font = Font(name=FONT, size=10, italic=True)
     header_row = FIRST_ROW - 1
