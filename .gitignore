@@ -10,4 +10,5 @@ tests/data/
 .cache/
 .vscode/
 .qdrant/
+.qdrant_drafts/
 reports/
