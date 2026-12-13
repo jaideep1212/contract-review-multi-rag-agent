@@ -15,11 +15,16 @@ of the draft belongs to a numbered top heading, and the number says what to do w
 The mapping is a setting (TEMPLATE_SECTIONS), so a new template version needs no code change.
 
 SECTION_ROUTING decides how sections 2-5 are filed:
-    template    (default) by the heading number above - exact, nothing to guess
+    template    (default) by the heading number above - exact, nothing to guess, no
+                classification: the draft is assumed to put every clause under its right
+                main heading
     contextual  by meaning: the votes of the most similar knowledge-base passages
-                (classify.py), as before - an option, e.g. for drafts off the template
-Fixed sections are fixed in both modes. A part whose number is not in the mapping (no
-numbered heading found) is filed by meaning, so nothing is lost.
+                (classify.py) - an option, e.g. for drafts off the template
+Fixed sections are fixed in both modes.
+
+A part without a heading number of its own (the parser lost a heading, e.g. OCR misread
+it) is under the same main heading as the part before it, so it takes that part's place.
+Text before the first numbered heading (preamble, parties) is front matter: fixed.
 """
 from __future__ import annotations
 
@@ -99,10 +104,17 @@ def top_number(chunk) -> str | None:
 
 def split(embedded: list, config: TemplateConfig) -> tuple[list, list, list]:
     """(fixed parts, parts filed by the template, parts to file by meaning), each in document
-    order. Template-filed parts carry their section, the clause-number rule and confidence 1."""
+    order (embedded must be in document order). Template-filed parts carry their section,
+    the clause-number rule and confidence 1. By meaning only with SECTION_ROUTING=contextual.
+    """
     fixed, routed, by_meaning = [], [], []
+    # before the first numbered heading: front matter (if the template has fixed sections)
+    current = FIXED if config.fixed_numbers else None
     for e in embedded:
         target = config.target(e.chunk)
+        if target is None:
+            target = current                # under the same main heading as the part before
+        current = target
         if target == FIXED:
             fixed.append(e)
         elif target is not None and config.routing == "template":
@@ -131,5 +143,6 @@ def decisions(routed: list) -> list:
             key=key, title=clause_title(items[0].chunk), section=section, best=section,
             confidence=1.0, shares={section: 1.0}, voters=0, unmatched=0.0,
             chunk_ids=[e.chunk.metadata.chunk_id for e in items],
-            reason=f"heading {top_number(items[0].chunk)} of the contract template"))
+            reason=f"main heading {top_number(items[0].chunk) or 'above it'} of the "
+                   "contract template"))
     return out
