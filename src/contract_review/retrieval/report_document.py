@@ -273,7 +273,8 @@ def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
     if confidence is not None:
         filed_label += f" (confidence {confidence:.2f})"
     hits = [h for _, h in best[:2]] if no_match else m.hits[:1]
-    row = {"id": pid, "chunk_id": meta.chunk_id, "clause": clause_name(m),
+    row = {"id": pid, "chunk_id": meta.chunk_id, "position": meta.chunk_index,
+           "clause": clause_name(m),
            "part": meta.element_type.value,
            "part_label": "Table row" if meta.element_type.value == "table_row" else "Text",
            "draft_text": tidy_text(m.draft.text),
