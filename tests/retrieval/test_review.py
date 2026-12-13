@@ -175,11 +175,11 @@ def _sheet(doc, name):
     return next(s for s in doc["sheets"] if s["name"] == name)
 
 
-def test_document_has_the_five_sheets(review):
+def test_document_has_the_four_team_sheets(review):
     doc = _doc(review)
     assert doc["schema"] == "contract-review/report-1"
     assert [s["name"] for s in doc["sheets"]] == ["Legal", "Manufacturing", "Service",
-                                                  "Sustainability", "No close match"]
+                                                  "Sustainability"]   # no "No close match"
     assert doc["ai"] is None and doc["summary"] is None
     assert doc["settings"]["close_match_limit"] == 0.70
     assert doc["settings"]["instructions_required_below"] == 0.80
@@ -213,20 +213,23 @@ def test_every_sheet_has_the_seven_columns_plus_hidden_ids(review):
             "input_text", "output_text", "output_number")
 
 
-def test_template_part_without_support_goes_to_no_close_match(review):
-    sheet = _sheet(_doc(review), "No close match")
+def test_part_without_support_stays_on_its_team_sheet(review):
+    sheet = _sheet(_doc(review), "Sustainability")
     pvc = next(r for r in sheet["rows"] if "PVC" in r["draft_text"])
     assert pvc["filed_under"]["section"] == "sustainability"           # heading 5
     assert pvc["filed_under"]["confidence"] == 1.0
     assert pvc["why_here"] == "Nothing similar in its team's documents."
+    assert pvc["matches"] == []                                         # red Instructions
 
 
-def test_parts_below_the_limit_go_to_no_close_match(contextual):
-    sheet = _sheet(_doc(contextual), "No close match")
-    pvc = next(r for r in sheet["rows"] if "PVC" in r["draft_text"])
+def test_general_part_goes_to_the_team_of_its_closest_passage(contextual):
+    doc = _doc(contextual)
+    (pvc,) = [r for s in doc["sheets"] for r in s["rows"] if "PVC" in r["draft_text"]]
+    (sheet,) = [s["name"] for s in doc["sheets"] if pvc in s["rows"]]
     assert pvc["filed_under"]["section"] == "general"
+    assert sheet == pvc["matches"][0]["section_label"]                  # closest passage
     assert pvc["why_here"].startswith("No team reached 0.60 confidence")
-    assert pvc["matches"][0]["score"] >= pvc["matches"][1]["score"]   # best first
+    assert f"on the {sheet} sheet" in pvc["why_here"]
 
 
 def test_every_part_once_with_ids_in_draft_order(review):
@@ -279,8 +282,7 @@ def _rows(ws):
 
 def test_workbook_follows_the_document(review, tmp_path):
     wb = _workbook(review, tmp_path)
-    assert wb.sheetnames == ["Legal", "Manufacturing", "Service", "Sustainability",
-                             "No close match"]
+    assert wb.sheetnames == ["Legal", "Manufacturing", "Service", "Sustainability"]
     ws = wb["Service"]
     header, rows = _rows(ws)
     assert header == [
@@ -299,11 +301,11 @@ def test_workbook_follows_the_document(review, tmp_path):
 
 def test_required_instructions_are_highlighted(review, tmp_path):
     wb = _workbook(review, tmp_path)
-    ws = wb["No close match"]
+    ws = wb["Sustainability"]
     _, rows = _rows(ws)
     assert any("PVC" in r["Draft text"] for r in rows)
     (cf,) = list(ws.conditional_formatting)
-    assert str(cf.sqref).startswith("E5:E")                     # the Instructions column
+    assert str(cf.sqref).startswith("E5")                       # the Instructions column
     assert cf.rules[0].formula == ['AND(OR(D5="",D5<0.8),LEN(TRIM(E5))=0)']
     assert sum(len(_rows(wb[s])[1]) for s in wb.sheetnames) == len(review.matches)
     assert wb["Manufacturing"]["A5"].value == "No draft parts on this sheet."
@@ -403,7 +405,7 @@ def test_json_format_writes_only_the_json_report(cli, tmp_path, capsys):
     assert code == 0 and report.name.startswith("contract_draft_report_")
     assert report.suffix == ".json"
     doc = json.loads(report.read_text(encoding="utf-8"))
-    assert doc["schema"] == "contract-review/report-1" and len(doc["sheets"]) == 5
+    assert doc["schema"] == "contract-review/report-1" and len(doc["sheets"]) == 4
     assert f"Report (JSON):     {report.resolve()}" in capsys.readouterr().out
 
 
@@ -581,23 +583,23 @@ def test_llm_fills_the_ai_fields_and_writes_the_usage_csv(cli, tmp_path, monkeyp
     assert "about $0.04" in screen and "Usage per call:" in screen
 
 
-def test_llm_shows_the_ai_verdict_and_suggestion_in_excel(cli, tmp_path, monkeypatch):
+def test_llm_shows_the_ai_explanation_and_suggestion_in_excel(cli, tmp_path, monkeypatch):
     from openpyxl import load_workbook
     _fake_comparer(monkeypatch)
     _, out_dir = run_cli(cli, tmp_path, ai=True)
     (xlsx,) = out_dir.glob("*_report_*.xlsx")
     ws = load_workbook(xlsx)["Service"]
     header, rows = _rows(ws)
-    assert header[:10] == ["Clause", "Draft text", "Closest knowledge-base passage",
-                           "Similarity score", "AI verdict", "AI explanation",
-                           "AI suggestion", "Instructions", "Generated text",
-                           "Confidence score"]                 # read before instructing
+    assert header[:9] == ["Clause", "Draft text", "Closest knowledge-base passage",
+                          "Similarity score", "AI explanation", "AI suggestion",
+                          "Instructions", "Generated text",
+                          "Confidence score"]                  # read before instructing
+    assert "AI verdict" not in header                         # removed: read as a contradiction
     first = rows[0]
-    assert first["AI verdict"] in ("Consistent", "Not covered")
     assert first["AI suggestion"].startswith("Use the knowledge-base wording. Reason for P")
-    assert "AI verdict, explanation and suggestion" in ws["A3"].value
+    assert "AI explanation and suggestion" in ws["A3"].value
     (rule_range,) = [str(r.sqref) for r in ws.conditional_formatting]
-    assert rule_range.startswith("H5")                   # red "required" moved with Instructions
+    assert rule_range.startswith("G5")                   # red "required" moved with Instructions
 
 
 def test_llm_is_the_default_and_the_old_option_is_gone(cli, tmp_path, monkeypatch):

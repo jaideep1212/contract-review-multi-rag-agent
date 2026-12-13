@@ -7,7 +7,7 @@
                        (executive summary, team summaries, priorities) AND a suggestion for
                        every part: knowledge-base or draft wording, which section, and why
                        (report.py); code checks it before use
-        always      3. the report document: one JSON document with five sheets
+        always      3. the report document: one JSON document with four team sheets
                        (report_document.py) - the report itself
                     4. saved in the format set by REPORT_FORMAT in .env: the JSON file, or
                        the Excel workbook converted from it (excel_report.py)
@@ -34,7 +34,6 @@ from contract_review.common.models import Section
 from contract_review.retrieval.compare import Assessment, ClauseComparer
 from contract_review.retrieval.report import group_clauses, write_overview
 from contract_review.retrieval.report_document import (
-    NO_MATCH_SHEET,
     TEAM_NAMES,
     TEAM_ORDER,
     Bands,
@@ -112,13 +111,11 @@ class ReportAgent:
         for m in review.matches:
             cid = m.draft.metadata.chunk_id
             sheet, best = where_to[cid]
-            if sheet is not None:
-                context = f"sheet: {TEAM_NAMES[sheet]}; best match {m.best_score:.2f}"
-            else:
+            score = "none" if m.best_score is None else f"{m.best_score:.2f}"
+            context = f"sheet: {TEAM_NAMES[sheet]}; best match {score}"
+            if m.draft.metadata.section.value == "general":
                 near = ", ".join(f"{s.value} {h.score:.2f}" for s, h in best[:2])
-                context = (f"sheet: {NO_MATCH_SHEET}; filed under "
-                           f"{m.draft.metadata.section.value}; closest teams: "
-                           f"{near or 'none'}")
+                context += f"; no certain team; closest teams: {near or 'none'}"
             parts[cid] = (ids[cid], context)
         return parts
 

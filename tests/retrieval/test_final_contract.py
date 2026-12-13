@@ -58,11 +58,10 @@ DOC = {"settings": {"close_match_limit": 0.7, "instructions_required_below": 0.8
             ["4 Service Terms", "4.2 Service Levels"],
             "Severity: P1; Initial response: 1 hour; Target workaround: 8 hours",
             "Immediate intake and coordinated restoration activity", 0.84, "table_row")]),
-    sheet("Sustainability", []),
-    sheet("No close match", [
+    sheet("Sustainability", [
         row("P4", "Clause 5.2 - Packaging", ["5 Sustainability", "5.2 Packaging"],
             "Packaging must be free of PVC.", "Claims should be supported by evidence.", 0.57),
-        row("P5", "Clause 6.2 - Execution", ["6 Execution"],
+        row("P5", "Clause 5.3 - Reporting", ["5 Sustainability", "5.3 Reporting"],
             "Signed for the Buyer: Name / Title / Date", None, None)])]}
 
 
@@ -166,8 +165,8 @@ def test_nothing_starts_while_instructions_are_missing(tmp_path, fake, capsys):
     assert run(path, tmp_path) == 1
     err = capsys.readouterr().err
     assert "Not started: 2 clause part(s) have a similarity score below 0.80" in err
-    assert "No close match, row 5: Clause 5.2 - Packaging (0.57)" in err
-    assert "No close match, row 6: Clause 6.2 - Execution (no match)" in err
+    assert "Sustainability, row 5: Clause 5.2 - Packaging (0.57)" in err
+    assert "Sustainability, row 6: Clause 5.3 - Reporting (no match)" in err
     assert fake == []                                     # no AI connection was even made
     assert not list(tmp_path.glob("*.docx")) and path.read_bytes() == before
 

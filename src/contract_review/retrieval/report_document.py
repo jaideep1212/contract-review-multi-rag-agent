@@ -12,7 +12,7 @@ The JSON document is the report. Everything else is a view of it:
       "ai":       null, or the models and token usage (not with --nollm)
       "summary":  null, or the AI's executive summary, team summaries and priorities
                   (not with --nollm)
-      "sheets":   the five sheets, each with
+      "sheets":   the four team sheets, each with
                     "columns": what to show, in which order - key (path into a row), label,
                                type (text, score, label, input_choice, input_text), width
                     "rows":    one per draft part, see _row()
@@ -40,12 +40,11 @@ from pathlib import Path
 from contract_review.common.models import DocType, Section
 from contract_review.pipeline.classify import TEAM_SECTIONS
 
-__all__ = ["BANDS", "Band", "Bands", "DOC_TYPE_NAMES", "NO_MATCH_SHEET", "SCHEMA",
+__all__ = ["BANDS", "Band", "Bands", "DOC_TYPE_NAMES", "SCHEMA",
            "TEAM_NAMES", "TEAM_ORDER", "USE_CHOICES", "build_report", "clause_name",
            "part_ids", "placement", "save_json", "source_label"]
 
 SCHEMA = "contract-review/report-1"
-NO_MATCH_SHEET = "No close match"
 TEAM_ORDER = [Section.LEGAL, Section.MANUFACTURING, Section.SERVICE, Section.SUSTAINABILITY,
               Section.GENERAL]
 TEAM_NAMES = {Section.LEGAL: "Legal", Section.MANUFACTURING: "Manufacturing",
@@ -94,7 +93,7 @@ ENV_BANDS = {"strong": "REVIEW_STRONG_SCORE", "close": "REVIEW_CLOSE_SCORE",
 @dataclass(frozen=True)
 class Bands:
     """Similarity limits: >= strong very close, >= close close, >= weak partial, else none.
-    `close` is also the limit for the team sheets (below it: "No close match")."""
+    `close` marks a close match; below it the row explains why (why_here)."""
     strong: float = 0.85
     close: float = 0.70
     weak: float = 0.60
@@ -166,9 +165,11 @@ def _team(section: Section) -> str:
 
 # ---------- Which sheet, which id ----------
 
-def placement(review, limit: float) -> dict[str, tuple]:
-    """chunk id -> (team section, or None for "No close match"; [(team, best hit)] best
-    first). The team sheets take parts filed under a team whose best passage reaches limit."""
+def placement(review, limit: float | None = None) -> dict[str, tuple]:
+    """chunk id -> (team sheet, [(team, best hit)] best first). Every part goes to a team
+    sheet: its own team; a General part (no certain team) to the team of its closest
+    passage. A low similarity does not move a part - its red Instructions cell asks for
+    the reviewer's decision on its own team's sheet. (limit: kept for old callers.)"""
     out = {}
     for m in review.matches:
         cid, s = m.draft.metadata.chunk_id, m.draft.metadata.section
@@ -181,8 +182,13 @@ def placement(review, limit: float) -> dict[str, tuple]:
                 if sec in TEAM_SECTIONS and sec not in seen:
                     seen[sec] = h
             best = list(seen.items())
-        ok = s in TEAM_SECTIONS and m.best_score is not None and m.best_score >= limit
-        out[cid] = (s if ok else None, best)
+        if s in TEAM_SECTIONS:
+            team = s
+        elif best:
+            team = best[0][0]                        # General: the closest passage's team
+        else:
+            team = TEAM_ORDER[0]                     # nothing anywhere: the first sheet
+        out[cid] = (team, best)
     return out
 
 
@@ -236,7 +242,6 @@ def layout(meta) -> dict | None:
 # The AI's results per part, shown to the reviewer next to the similarity score so they can be
 # read before the Instructions are written. Not in a report made with --nollm.
 AI_COLUMNS = [
-    {"key": "ai.verdict_label", "label": "AI verdict", "type": "label", "width": 14},
     {"key": "ai.explanation", "label": "AI explanation", "type": "text", "width": 55},
     {"key": "ai_suggestion.text", "label": "AI suggestion", "type": "text", "width": 45},
 ]
@@ -290,15 +295,15 @@ def _ai(a) -> dict | None:
             "check_notes": list(a.notes)}
 
 
-def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
-         assessments, advice, general_below: float) -> dict:
+def _row(m, pid: str, decision, bands: Bands, *, team: Section, assessments, advice,
+         general_below: float) -> dict:
     meta = m.draft.metadata
     filed = meta.section
     filed_label = _team(filed)
     confidence = round(decision.confidence, 4) if decision is not None else None
     if confidence is not None:
         filed_label += f" (confidence {confidence:.2f})"
-    hits = [h for _, h in best[:2]] if no_match else m.hits[:1]
+    hits = m.hits[:1]
     row = {"id": pid, "chunk_id": meta.chunk_id, "position": meta.chunk_index,
            "clause": clause_name(m),
            "part": meta.element_type.value,
@@ -317,15 +322,15 @@ def _row(m, pid: str, decision, best: list, bands: Bands, *, no_match: bool,
            "ai_suggestion": None,
            "reviewer": {"instructions": ""},
            "generated": {"text": None, "confidence": None, "reason": None}}
-    if no_match:
-        if filed == Section.GENERAL:
-            reason = decision.reason if decision is not None else "no team was certain"
-            row["why_here"] = f"No team reached {general_below:.2f} confidence: {reason}."
-        elif m.best_score is None:
-            row["why_here"] = "Nothing similar in its team's documents."
-        else:
-            row["why_here"] = (f"Its best passage in its own team scores {m.best_score:.2f}, "
-                               f"below {bands.close:.2f}.")
+    if filed == Section.GENERAL:
+        reason = decision.reason if decision is not None else "no team was certain"
+        row["why_here"] = (f"No team reached {general_below:.2f} confidence ({reason}); on "
+                           f"the {TEAM_NAMES[team]} sheet, the team of its closest passage.")
+    elif m.best_score is None:
+        row["why_here"] = "Nothing similar in its team's documents."
+    elif m.best_score < bands.close:
+        row["why_here"] = (f"Its best passage in its own team scores {m.best_score:.2f}, "
+                           f"below {bands.close:.2f}.")
     a = (advice or {}).get(meta.chunk_id)
     if a is not None:
         row["ai_suggestion"] = {"use": a.use, "section": a.section, "reason": a.reason,
@@ -350,7 +355,7 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
     sheets = []
     for s in TEAM_SECTIONS:
         rows = [_row(m, ids[m.draft.metadata.chunk_id], decisions.get(m.draft.metadata.chunk_id),
-                     [], bands, no_match=False, assessments=assessments, advice=advice,
+                     bands, team=s, assessments=assessments, advice=advice,
                      general_below=general_below)
                 for m in review.matches
                 if where_to[m.draft.metadata.chunk_id][0] == s and (only in (None, s))]
@@ -359,19 +364,6 @@ def build_report(review, *, bands: Bands | None = None, general_below: float = 0
                                 f"{TEAM_NAMES[s]} passage",
                        "columns": _columns(with_ai),
                        "rows": rows})
-    rows = []
-    for m in review.matches:
-        cid = m.draft.metadata.chunk_id
-        sheet, best = where_to[cid]
-        if sheet is None and only in (None, m.draft.metadata.section):
-            rows.append(_row(m, ids[cid], decisions.get(cid), best, bands, no_match=True,
-                             assessments=assessments, advice=advice,
-                             general_below=general_below))
-    sheets.append({"id": "no_close_match", "name": NO_MATCH_SHEET, "kind": "no_close_match",
-                   "title": f"Draft parts with no close match (best similarity below "
-                            f"{bands.close:.2f}) or no certain team",
-                   "columns": _columns(with_ai),
-                   "rows": rows})
 
     return {
         "schema": SCHEMA,

@@ -112,9 +112,9 @@ def _start(ws, title: str, cols: list[dict], limit: float, required: float | Non
         ws["A3"] = (f"Similarity score: how close the passage is in meaning (1.00 = the "
                     f"same text). {limit:.2f} or more is a close match. A high score does not "
                     "mean the numbers, deadlines and limits are the same - compare them."
-                    + (" AI verdict, explanation and suggestion: the AI's reading of the "
-                       "draft against that passage - advice to check, not a decision."
-                       if "ai.verdict_label" in keys else ""))
+                    + (" AI explanation and suggestion: the AI's reading of the draft "
+                       "against that passage - advice to check, not a decision."
+                       if "ai.explanation" in keys else ""))
     for cell in ("A2", "A3"):
         ws[cell].font = Font(name=FONT, size=10, italic=True)
     header_row = FIRST_ROW - 1

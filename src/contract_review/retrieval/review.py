@@ -8,8 +8,8 @@
     default; --nollm leaves the AI out (no API calls, no AI columns, no usage CSV)
     other options: --out-dir reports  --section service  --top-k 3  --min-score 0.5
 
-The report is built first as one JSON document (report_document.py): five sheets - Legal,
-Manufacturing, Service, Sustainability and "No close match" - one row per draft part, with the
+The report is built first as one JSON document (report_document.py): four sheets - Legal,
+Manufacturing, Service and Sustainability - one row per draft part, with the
 closest knowledge-base passages, their scores, the AI's verdict and suggestion and the
 fields the reviewer fills in. REPORT_FORMAT in .env decides how it is saved: the document
 itself (json), or converted to a workbook (excel, the default).
