@@ -253,6 +253,8 @@ def test_report_document_and_workbook(tmp_path):
     rows = list(wb["Clauses"].iter_rows(min_row=5, values_only=True))
     first = dict(zip(header, rows[0]))
     assert (first["Verdict"], first["Section"], first["Weight"]) == ("Changed", "Service", 2)
+    assert "Match similarity" not in header
+    assert "Match similarity" not in wb["Clauses"]["A3"].value
 
 
 # ---------- command line ----------

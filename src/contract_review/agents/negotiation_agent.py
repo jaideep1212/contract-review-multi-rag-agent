@@ -460,7 +460,6 @@ CLAUSE_COLUMNS = [
     {"key": "change", "label": "What changed", "type": "text", "width": 40},
     {"key": "draft_text", "label": "Draft text", "type": "text", "width": 55},
     {"key": "final_text", "label": "Final contract text", "type": "text", "width": 55},
-    {"key": "similarity", "label": "Match similarity", "type": "number", "width": 11},
     {"key": "decided_by", "label": "Decided by", "type": "text", "width": 14},
     {"key": "reason", "label": "Reason", "type": "text", "width": 45},
     {"key": "draft_parts_text", "label": "Draft parts", "type": "text", "width": 14,
@@ -511,8 +510,8 @@ def build_document(result: NegotiationResult, *, review, final_file: str, model:
     legend = ["The more clauses with proposed changes, the lower the score; changes in "
               "service terms weigh most. The final contract is compared with the original "
               "draft, so manual edits in Word count too.",
-              "Match similarity: how close the final text is in meaning to the draft clause "
-              "(1.00 = the same). The LLM decides whether a matched clause was changed."]
+              "Clauses are matched to the draft by meaning; the LLM decides whether a "
+              "matched clause was changed."]
     return {
         "schema": "contract-review/negotiation-1",
         "created": created or datetime.now().isoformat(timespec="seconds"),
@@ -650,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
     if failed:
         print(f"  {failed} clause(s) could not be judged and count as changed - check them.")
     print(f"\nReport:            {report.resolve()}")
-    if comparer.calls:
+    if comparer.calls or comparer.call_log:    # also when every call failed
         usage = write_usage_csv(comparer.call_log,
                                 out_dir / f"{args.final.stem}_negotiation_usage_{stamp}.csv")
         cost = comparer.estimated_cost_usd
@@ -658,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
               f"{comparer.input_tokens:,} input / {comparer.output_tokens:,} output tokens"
               + (f", about ${cost:.2f}" if cost is not None else ""))
         print(f"Usage per call:    {usage.resolve()}")
+        from contract_review.retrieval.compare import failure_report
+        for line in failure_report(comparer.call_log):
+            print(line, file=sys.stderr)
     return 0
 
 
