@@ -191,12 +191,92 @@ def test_failures_mark_only_that_clause_unavailable(response, reason):
 
 def test_all_clauses_by_chunk_id_and_identical_clauses_cached():
     c = comparer(reply(answer()), workers=3)
-    other = ClauseMatches(chunk("Spare parts are stocked for ten years.", 5,
-                                doc_type=DocType.CONTRACT_DRAFT, source="draft.pdf"),
-                          [SearchHit(CREDITS, 0.5)])
-    out = c.assess_all([MATCH, other, MATCH])
-    assert set(out) == {DRAFT.metadata.chunk_id, other.draft.metadata.chunk_id}
-    assert c.calls == 2                                         # MATCH asked once
+    out = c.assess_all([MATCH, MATCH])
+    assert set(out) == {DRAFT.metadata.chunk_id}
+    assert c.calls == 1                                         # MATCH asked once
+
+
+# ---------- One call per clause ----------
+
+def part_chunk(text, index, clause="4.2", heads=SERVICE):
+    return ChunkModel.create(
+        text, doc_id="draft.pdf", chunk_index=index, source_file="draft.pdf",
+        doc_type=DocType.CONTRACT_DRAFT, section=Section.SERVICE,
+        classification_method=ClassificationMethod.CLAUSE_NUMBER_RULE,
+        classification_confidence=1.0, clause_id=clause, heading_path=heads,
+        element_type=ElementType.TEXT, run_id="r")
+
+
+SPARES = chunk("Spare parts shall be stocked for ten years after the last delivery.", 3)
+ROW = ClauseMatches(part_chunk("Spare parts are stocked for five years.", 7),
+                    [SearchHit(SPARES, 0.8), SearchHit(P1, 0.4)])
+OTHER_CLAUSE = ClauseMatches(part_chunk("Reports are sent monthly.", 9, clause="4.3",
+                                        heads=["4 Service Terms", "4.3 Reporting"]),
+                             [SearchHit(CREDITS, 0.5)])
+
+
+def part_answer(n, status="deviates", passage=1, quote="respond to P1 incidents within one hour"):
+    from contract_review.retrieval.compare import PartAnswer
+    return PartAnswer(part=n, status=status, summary=f"Part {n}.",
+                      differences=[Difference(topic="t", draft_says="a",
+                                              knowledge_base_says="b", passage=passage)],
+                      evidence=[Quote(passage=passage, quote=quote)])
+
+
+def test_the_parts_of_a_clause_are_compared_in_one_call():
+    from contract_review.retrieval.compare import CLAUSE_SYSTEM, ClauseAnswers
+    both = ClauseAnswers(parts=[part_answer(1, passage=1),
+                                part_answer(2, passage=3,
+                                            quote="stocked for ten years after the last")])
+    c = comparer(reply(both), reply(answer()))
+    out = c.assess_all([MATCH, ROW, OTHER_CLAUSE])
+    assert c.calls_needed([MATCH, ROW, OTHER_CLAUSE]) == 2
+    assert c.calls == 2                                  # clause 4.2 (2 parts) + clause 4.3
+    clause_req = next(r for r in c._client.requests if r["output_format"] is ClauseAnswers)
+    assert clause_req["system"] == CLAUSE_SYSTEM
+    text = clause_req["messages"][0]["content"]
+    assert "PART 1 (text; its passages: [1], [2])" in text          # P1, CREDITS
+    assert "PART 2 (text; its passages: [3], [1])" in text          # SPARES, P1: numbered once
+    assert text.count("Service credits are capped") == 1            # each passage once
+    a1, a2 = out[DRAFT.metadata.chunk_id], out[ROW.draft.metadata.chunk_id]
+    assert a1.status == a2.status == "deviates"
+    assert a2.evidence[0].passage == 1                   # clause's [3] = the part's own [1]
+    assert OTHER_CLAUSE.draft.metadata.chunk_id in out           # its own call
+    assert c.call_log[0].item.endswith("(2 parts)") or c.call_log[1].item.endswith("(2 parts)")
+
+
+def test_a_quote_from_another_parts_passage_is_removed():
+    from contract_review.retrieval.compare import ClauseAnswers
+    wrong = ClauseAnswers(parts=[part_answer(1, passage=3, quote="stocked for ten years"),
+                                 part_answer(2, passage=3, quote="stocked for ten years")])
+    out = comparer(reply(wrong)).assess_all([MATCH, ROW])
+    a1 = out[DRAFT.metadata.chunk_id]
+    assert a1.status == "needs_manual_review" and not a1.evidence   # [3] is not part 1's
+    assert out[ROW.draft.metadata.chunk_id].status == "deviates"
+
+
+def test_a_part_left_out_is_asked_on_its_own():
+    from contract_review.retrieval.compare import ClauseAnswers
+    only_first = ClauseAnswers(parts=[part_answer(1)])
+    c = comparer(reply(only_first), reply(answer()))
+    out = c.assess_all([MATCH, ROW])
+    assert c.calls == 2 and len(out) == 2
+    assert c._client.requests[1]["output_format"] is ClaudeAnswer   # the missing part alone
+
+
+def test_a_failed_clause_call_falls_back_to_one_call_per_part():
+    c = comparer(TimeoutError("slow"), reply(answer()), reply(answer()))
+    out = c.assess_all([MATCH, ROW])
+    assert [r["output_format"].__name__ for r in c._client.requests] == [
+        "ClauseAnswers", "ClaudeAnswer", "ClaudeAnswer"]
+    assert out[DRAFT.metadata.chunk_id].status == "deviates" and len(out) == 2
+
+
+def test_long_clauses_are_split():
+    from contract_review.retrieval.compare import CLAUSE_MAX_PARTS, clause_groups
+    many = [ClauseMatches(part_chunk(f"Part {i}.", i), [SearchHit(P1, 0.9)])
+            for i in range(CLAUSE_MAX_PARTS + 2)]
+    assert [len(g) for g in clause_groups(many)] == [CLAUSE_MAX_PARTS, 2]
 
 
 def test_token_count_and_cost():

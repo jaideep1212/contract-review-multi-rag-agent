@@ -2,7 +2,8 @@
 
     DraftReview (5 parts) ─► ReportAgent
         by default  1. the AI model compares every part with its passages (compare.py) -
-                       one call per part, several at a time; code verifies every quote
+                       one call per clause (its parts answered separately), several
+                       clauses at a time; code verifies every quote
                     2. one last call takes all those results and writes the overview
                        (executive summary, team summaries, priorities) AND a suggestion for
                        every part: knowledge-base or draft wording, which section, and why
@@ -69,6 +70,8 @@ class AIResult:
     summary: dict | None = None                      # executive summary, teams, priorities
     usage: str = ""                                  # one line for the screen
     info: dict = field(default_factory=dict)         # models and tokens, for the document
+    failures: list = field(default_factory=list)     # screen lines on failed AI calls
+    all_failed: bool = False                         # no call reached the model
 
 
 class ReportAgent:
@@ -107,7 +110,11 @@ class ReportAgent:
                 "input_tokens": sum(x.input_tokens for x in comparers),
                 "output_tokens": sum(x.output_tokens for x in comparers),
                 "estimated_cost_usd": None if None in costs else round(sum(costs), 4)}
-        return AIResult(assessments, overview.advice, _summary(overview, groups), usage, info)
+        from contract_review.retrieval.compare import failure_report
+        log = [r for c in comparers for r in c.call_log]
+        return AIResult(assessments, overview.advice, _summary(overview, groups), usage, info,
+                        failures=failure_report(log),
+                        all_failed=bool(log) and all(r.status != "ok" for r in log))
 
     def _parts(self, review) -> dict[str, tuple]:
         """Part ids (the same as in the report) and where each part lands, for the last

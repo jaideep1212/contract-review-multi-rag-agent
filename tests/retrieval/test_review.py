@@ -189,7 +189,8 @@ def test_document_has_the_four_team_sheets(review):
 def test_team_row_has_passage_score_instructions_and_generated_fields(review):
     row = next(r for r in _sheet(_doc(review), "Service")["rows"]
                if "P1 incidents" in r["draft_text"])
-    assert row["id"].startswith("P") and row["clause"] == "Clause 4.2 - Service Levels"
+    assert row["id"].startswith("P") and row["clause"] == "Clause 4.2.1 - Service Levels"
+    assert row["clause_group"] == "Clause 4.2 - Service Levels"       # the whole clause
     assert row["headings"] == ["4 Service Terms", "4.2 Service Levels"]
     assert row["filed_under"]["section"] == "service" and row["filed_under"]["confidence"] >= 0.6
     (best,) = row["matches"]
@@ -466,7 +467,7 @@ def test_review_keeps_the_draft_vectors_for_the_negotiation_agent(cli, tmp_path,
     for p in parts:
         r = rows[p.part_id]
         assert (p.text, p.section, p.clause) == (r["draft_text"], r["filed_under"]["section"],
-                                                 r["clause"])
+                                                 r["clause_group"])
         assert len(p.vector) == store.dimension
     assert f"(review id {doc['review_id']})" in capsys.readouterr().out
 
@@ -526,6 +527,9 @@ def _fake_comparer(monkeypatch, overview_ok=True):
             self.call_log.append(compare_module.CallRecord(
                 datetime.now(), 0.5, self.config.model, purpose, item, "ok", inp, 0, out, 0,
                 (inp * 8 + out * 40) / 1e6))
+
+        def calls_needed(self, matches):
+            return len(list(matches))
 
         def assess_all(self, matches):
             calls["clauses"] += len(matches)
@@ -700,3 +704,71 @@ def test_rows_keep_line_breaks_and_table_layout():
                            "header": ["Schedule", "Document"],
                            "cells": ["1", "Product description"]}
     assert layout(SimpleNamespace(table_key=None, table_header=None, table_cells=None)) is None
+
+
+
+def test_parts_of_a_clause_are_numbered_in_the_drafts_order(review):
+    doc = _doc(review)
+    rows = sorted((r for s in doc["sheets"] for r in s["rows"]), key=lambda r: r["position"])
+    by_clause: dict[str, list[str]] = {}
+    for r in rows:
+        group = r["clause_group"].replace(" (one row of a table)", "")
+        by_clause.setdefault(group, []).append(r["clause"])
+    service = by_clause["Clause 4.2 - Service Levels"]
+    assert len(service) > 1
+    assert service == [f"Clause 4.2.{n} - Service Levels" + (" (one row of a table)"
+                                                             if "table" in c else "")
+                       for n, c in enumerate(service, start=1)]
+    singles = [names for names in by_clause.values() if len(names) == 1]
+    assert singles and all(names[0].startswith(group) for group, names in by_clause.items()
+                           if len(names) == 1)        # a one-part clause keeps its number
+
+
+def test_part_numbers_do_not_imitate_real_sub_clauses():
+    from types import SimpleNamespace
+
+    from contract_review.retrieval.report_document import part_numbers
+
+    def m(i, cid):
+        return SimpleNamespace(draft=SimpleNamespace(metadata=SimpleNamespace(
+            clause_id=cid, chunk_id=f"c{i}")))
+    review = SimpleNamespace(matches=[m(1, "2.1"), m(2, "2.1"), m(3, "2.1.1"), m(4, "3.2"),
+                                      m(5, "3.2"), m(6, "4.1")], fixed=[])
+    assert part_numbers(review) == {"c1": "2.1 part 1", "c2": "2.1 part 2", "c3": "2.1.1",
+                                    "c4": "3.2.1", "c5": "3.2.2", "c6": "4.1"}
+
+
+def test_when_no_ai_call_reaches_the_model_the_screen_says_why(cli, tmp_path, monkeypatch,
+                                                                capsys):
+    from contract_review.retrieval import compare as compare_module
+    real = compare_module.ClauseComparer
+
+    class Refused:
+        """Every request fails before the model answers (bad key, unknown model, proxy)."""
+        def __init__(self):
+            self.messages = self.responses = self
+
+        def parse(self, **kw):
+            raise PermissionError("401 invalid api key")
+    monkeypatch.setattr(compare_module, "ClauseComparer",
+                        lambda config=None, **kw: real(config, client=Refused()))
+    code, out_dir = run_cli(cli, tmp_path, ai=True)
+    out, err = capsys.readouterr()
+    assert code == 1                                  # report written, but no AI results
+    assert "0 call(s), 0 input / 0 output tokens" in out
+    assert "NONE reached the model" in err
+    assert "x the API call failed (PermissionError: 401 invalid api key)" in err
+    assert len(list(out_dir.glob("*_report_*"))) == 1
+
+
+def test_failure_report_lists_the_reasons():
+    from datetime import datetime
+
+    from contract_review.retrieval.compare import CallRecord, failure_report
+
+    def rec(status):
+        return CallRecord(datetime.now(), 0.1, "m", "p", "i", status, 0, 0, 0, 0, None)
+    assert failure_report([rec("ok"), rec("ok")]) == []
+    lines = failure_report([rec("ok"), rec("cut off"), rec("cut off"), rec("timeout")])
+    assert lines[0] == "3 of 4 AI call(s) failed:"
+    assert lines[1:3] == ["  2 x cut off", "  1 x timeout"]

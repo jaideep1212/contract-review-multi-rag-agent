@@ -20,6 +20,12 @@ Why code checks the answer: an LLM can misquote or claim something the passages 
   - refusals, cut-off answers and API errors -> "not available" for that clause only
 Clauses without any passage are "not covered" without calling the API.
 
+One call per CLAUSE: the parts of one clause (paragraphs, list items, table rows of 2.1) go to
+the model together - the clause's passages numbered once, each part with the passages found
+for it - and the model answers every part separately. Fewer calls than one per part, with the
+clause's context; the answers are checked per part exactly as before. A clause that fails as
+a whole (API error, cut off twice, a part left out) falls back to one call per part.
+
 Privacy: with this step on, the draft's clauses and their passages are sent to the provider's
 API. OpenAI calls are made with store=False (the response is not kept for later retrieval).
 
@@ -199,6 +205,24 @@ def write_usage_csv(records: Iterable[CallRecord], path: str | Path) -> Path:
     return path
 
 
+def failure_report(records: Iterable[CallRecord]) -> list[str]:
+    """Screen lines about failed AI calls ([] if all answered): how many, and the reasons,
+    most frequent first. A call that never reached the model has no tokens, so a run whose
+    calls all failed shows 0 calls and 0 tokens - these lines say why."""
+    from collections import Counter
+    rows = list(records)
+    failed = [r for r in rows if r.status != "ok"]
+    if not failed:
+        return []
+    lines = [f"{len(failed)} of {len(rows)} AI call(s) failed"
+             + (" - NONE reached the model, the AI results are empty:" if len(failed) ==
+                len(rows) else ":")]
+    for reason, n in Counter(r.status for r in failed).most_common(3):
+        lines.append(f"  {n} x {reason}")
+    lines.append("  (status column of the usage CSV, one row per call)")
+    return lines
+
+
 # ---------- What the model must return (sent as a JSON schema) ----------
 
 class Difference(BaseModel):
@@ -230,6 +254,15 @@ class ClaudeAnswer(BaseModel):
 
 
 # ---------- What the report gets (after checking) ----------
+
+class PartAnswer(ClaudeAnswer):
+    part: int = Field(description="The number of the part this answer is for")
+
+
+class ClauseAnswers(BaseModel):
+    """The structured answer for all parts of one clause - one entry per part."""
+    parts: list[PartAnswer] = Field(description="One answer per part, in the parts' order")
+
 
 @dataclass(frozen=True)
 class Assessment:
@@ -264,16 +297,84 @@ evidence: copy exact words from the passages (at most 30 words each) that suppor
 Copy them character for character; never paraphrase inside a quote."""
 
 
+CLAUSE_SYSTEM = SYSTEM.replace("You compare ONE clause",
+                               "You compare the PARTS of ONE clause") + """
+
+This clause has several PARTS (paragraphs, list items or table rows). Answer EVERY part \
+separately, with its part number, in the parts' order. Each part lists the passages found \
+for it: compare a part only with its own passages and cite only those. Use the other parts \
+only as context (e.g. a table row's meaning within its clause)."""
+
+CLAUSE_MAX_PARTS = 8                   # more parts than this: the clause is split
+
+
+def _clause_prompt(group: list) -> tuple[str, list]:
+    """(prompt, passages): the clause's passages numbered once; each part with its own."""
+    passages, number = [], {}
+    for m in group:
+        for h in m.hits:
+            cid = h.chunk.metadata.chunk_id
+            if cid not in number:
+                number[cid] = len(passages) + 1
+                passages.append(h)
+    lines = ["DRAFT CLAUSE", _clause_header(group[0].draft), ""]
+    for i, m in enumerate(group, start=1):
+        own = ", ".join(f"[{number[h.chunk.metadata.chunk_id]}]" for h in m.hits) or "none"
+        kind = "table row" if m.draft.metadata.element_type.value == "table_row" else "text"
+        lines += [f"PART {i} ({kind}; its passages: {own})", m.draft.text, ""]
+    lines.append("PASSAGES FROM THE KNOWLEDGE BASE")
+    for i, hit in enumerate(passages, start=1):
+        lines += ["", f"[{i}] {_where(hit)}", hit.chunk.text]
+    return "\n".join(lines), passages
+
+
+def _where(hit) -> str:
+    m = hit.chunk.metadata
+    return ", ".join(x for x in [m.source_file, f"page {m.page_number}" if m.page_number else "",
+                                 f"clause {m.clause_id}" if m.clause_id else "",
+                                 m.doc_type.value.replace("_", " ")] if x)
+
+
+def _own_numbers(answer: PartAnswer, match, passages: list) -> ClaudeAnswer:
+    """The answer with the clause's passage numbers turned into the part's own (1 = its
+    first passage). A passage that is not the part's own becomes 0: check() removes it."""
+    own = {h.chunk.metadata.chunk_id: i for i, h in enumerate(match.hits, start=1)}
+
+    def mine(n: int) -> int:
+        if 1 <= n <= len(passages):
+            return own.get(passages[n - 1].chunk.metadata.chunk_id, 0)
+        return 0
+    return ClaudeAnswer(
+        status=answer.status, summary=answer.summary,
+        differences=[d.model_copy(update={"passage": mine(d.passage)})
+                     for d in answer.differences],
+        evidence=[q.model_copy(update={"passage": mine(q.passage)}) for q in answer.evidence])
+
+
+def clause_key(match) -> tuple:
+    """Parts with the same clause number (or heading path) are one clause."""
+    m = match.draft.metadata
+    return ("id", m.clause_id) if m.clause_id else ("path", tuple(m.heading_path))
+
+
+def clause_groups(matches: Iterable) -> list[list]:
+    """The matches with passages, grouped by clause in the draft's order, at most
+    CLAUSE_MAX_PARTS parts per group."""
+    groups: dict[tuple, list] = {}
+    for m in matches:
+        if m.hits:
+            groups.setdefault(clause_key(m), []).append(m)
+    out = []
+    for parts in groups.values():
+        out += [parts[i:i + CLAUSE_MAX_PARTS] for i in range(0, len(parts), CLAUSE_MAX_PARTS)]
+    return out
+
+
 def _prompt(match) -> str:
     lines = ["DRAFT CLAUSE", _clause_header(match.draft), match.draft.text, "",
              "PASSAGES FROM THE KNOWLEDGE BASE"]
     for i, hit in enumerate(match.hits, start=1):
-        m = hit.chunk.metadata
-        where = ", ".join(x for x in [m.source_file,
-                                      f"page {m.page_number}" if m.page_number else "",
-                                      f"clause {m.clause_id}" if m.clause_id else "",
-                                      m.doc_type.value.replace("_", " ")] if x)
-        lines += ["", f"[{i}] {where}", hit.chunk.text]
+        lines += ["", f"[{i}] {_where(hit)}", hit.chunk.text]
     return "\n".join(lines)
 
 
@@ -372,11 +473,49 @@ class ClauseComparer:
         return result
 
     def assess_all(self, matches: Iterable) -> dict[str, Assessment]:
-        """{draft chunk id: assessment}, several clauses at a time."""
+        """{draft chunk id: assessment}: one call per clause (several clauses at a time);
+        parts without passages need no call."""
         matches = list(matches)
+        out = {m.draft.metadata.chunk_id: self.assess(m) for m in matches if not m.hits}
         with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
-            results = list(pool.map(self.assess, matches))
-        return {m.draft.metadata.chunk_id: a for m, a in zip(matches, results, strict=True)}
+            for result in pool.map(self.assess_clause, clause_groups(matches)):
+                out.update(result)
+        return {m.draft.metadata.chunk_id: out[m.draft.metadata.chunk_id] for m in matches}
+
+    def assess_clause(self, group: list) -> dict[str, Assessment]:
+        """All parts of one clause in one call; a part the answer leaves out - or the whole
+        clause, if the call fails - is asked on its own."""
+        unique = {m.draft.metadata.chunk_id: m for m in group}       # a part only once
+        if len(unique) < len(group):
+            return self.assess_clause(list(unique.values()))
+        if len(group) == 1:
+            return {group[0].draft.metadata.chunk_id: self.assess(group[0])}
+        content, passages = _clause_prompt(group)
+        m0 = group[0].draft.metadata
+        title = m0.heading_path[-1] if m0.heading_path else "untitled"
+        limit = max(self.config.max_tokens, 1200 * len(group) + 2000)   # answers per part
+        answer, problem = self.ask(CLAUSE_SYSTEM, content, ClauseAnswers, max_tokens=limit,
+                                   purpose="clause comparison",
+                                   item=f"{title} ({len(group)} parts)")
+        by_number = {}
+        for a in (getattr(answer, "parts", None) or []):
+            by_number.setdefault(a.part, a)
+        out = {}
+        for i, m in enumerate(group, start=1):
+            cid = m.draft.metadata.chunk_id
+            if i in by_number:
+                result = check(_own_numbers(by_number[i], m, passages), m, self.config.model)
+                key = (m.draft.text, tuple(h.chunk.metadata.chunk_id for h in m.hits))
+                with self._lock:
+                    self._cache[key] = result
+                out[cid] = result
+            else:                                    # left out, or the clause call failed
+                out[cid] = self.assess(m)
+        return out
+
+    def calls_needed(self, matches: Iterable) -> int:
+        """How many comparison calls assess_all makes (if none fails)."""
+        return len(clause_groups(matches))
 
     @property
     def estimated_cost_usd(self) -> float | None:

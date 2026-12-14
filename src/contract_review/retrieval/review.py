@@ -159,8 +159,10 @@ def main(argv: list[str] | None = None) -> int:
     ai = None
     if comparer is not None:
         teams = _teams(review, only)
-        print(f"The report agent compares {sum(len(ms) for _, ms in teams)} clause part(s) "
-              f"with {comparer.config.model} ...")
+        parts = [m for _, ms in teams for m in ms]
+        print(f"The report agent compares {len(parts)} part(s) in "
+              f"{comparer.calls_needed(parts)} clause call(s) + 1 overview call with "
+              f"{comparer.config.model} ...")
         ai = agent.assess(review, teams)
         from contract_review.retrieval.compare import write_usage_csv
         comparers = [comparer] if overview_comparer is comparer \
@@ -184,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     if ai is not None:
         print(f"AI usage:          {ai.usage}")
         print(f"Usage per call:    {paths['usage'].resolve()}")
+        for line in ai.failures:
+            print(line, file=sys.stderr)
+        if ai.all_failed:
+            return 1                       # the report exists, but without any AI results
     return 0
 
 
